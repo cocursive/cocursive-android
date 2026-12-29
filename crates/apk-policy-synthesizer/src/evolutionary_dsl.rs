@@ -1094,6 +1094,71 @@ pub struct SynthesizedAstGenome {
     pub wan_crossover_branch: Option<(f32, f32, f32, f32)>,
 }
 
+/// Algebraic AST & backwards register-liveness pass pruning dead instructions (`r10..=r14` live roots)
+/// and folding trivial identity moves so compiled Policy VM programs stay compact (`<< 150` fuel).
+pub fn simplify_and_prune_vm_instructions(instructions: Vec<VmOp>) -> Vec<VmOp> {
+    if instructions
+        .iter()
+        .any(|op| matches!(op, VmOp::RepeatBlock { .. }))
+    {
+        return instructions;
+    }
+
+    // Root live registers at VM halt: r10..=r14 (`quant_bits`, `error_beta`, `tick_ms`, `lookahead`, `rb_thresh`).
+    let mut live_mask: u16 = (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14);
+    let mut kept_rev: Vec<VmOp> = Vec::with_capacity(instructions.len());
+
+    for op in instructions.into_iter().rev() {
+        if let VmOp::Move { dst, src } = op {
+            if dst == src {
+                continue;
+            }
+        }
+
+        let (dst_reg, src_regs): (u8, [Option<u8>; 4]) = match op {
+            VmOp::LoadConst { dst, .. } => (dst, [None, None, None, None]),
+            VmOp::Move { dst, src }
+            | VmOp::Clamp { dst, src, .. }
+            | VmOp::Sqrt { dst, src }
+            | VmOp::Abs { dst, src } => (dst, [Some(src), None, None, None]),
+            VmOp::Add { dst, a, b }
+            | VmOp::Sub { dst, a, b }
+            | VmOp::Mul { dst, a, b }
+            | VmOp::Div { dst, a, b }
+            | VmOp::Min { dst, a, b }
+            | VmOp::Max { dst, a, b } => (dst, [Some(a), Some(b), None, None]),
+            VmOp::SelectGt {
+                dst,
+                lhs,
+                rhs,
+                if_true,
+                if_false,
+            } => (dst, [Some(lhs), Some(rhs), Some(if_true), Some(if_false)]),
+            VmOp::RepeatBlock { .. } => unreachable!(),
+        };
+
+        if (dst_reg as usize) >= NUM_VM_REGISTERS {
+            continue;
+        }
+        let dst_bit = 1u16 << dst_reg;
+        if (live_mask & dst_bit) == 0 {
+            // Instruction writes to a dead register that is never read before overwrite or halt!
+            continue;
+        }
+
+        live_mask &= !dst_bit;
+        for r in src_regs.into_iter().flatten() {
+            if (r as usize) < NUM_VM_REGISTERS {
+                live_mask |= 1u16 << r;
+            }
+        }
+        kept_rev.push(op);
+    }
+
+    kept_rev.reverse();
+    kept_rev
+}
+
 impl SynthesizedAstGenome {
     pub fn default_anchor() -> Self {
         Self {
@@ -1181,18 +1246,23 @@ impl SynthesizedAstGenome {
             hi: MAX_TICK_MS,
         });
 
-        // 4. Bandwidth-delay-product (BDP) speculative lookahead scaling (r13):
-        // r13 = clamp(upload_mbps * tick_ms * bdp_node_scale * ema_accept_rate, 2, 28)
+        // 4. Compute-BDP Min-Envelope speculative lookahead scaling (r13):
+        // Matches Sequoia tree size simultaneously to stage compute ceiling `(tick_ms - 34.0) * 0.60`
+        // and upload wire BDP `upload_mbps * tick_ms * bdp_node_scale`!
         instructions.push(VmOp::Mul { dst: 5, a: 2, b: 12 });
         instructions.push(VmOp::LoadConst {
             dst: 6,
-            val: self.bdp_node_scale.clamp(0.001, 0.060),
+            val: self.bdp_node_scale.clamp(0.004, 0.065),
         });
         instructions.push(VmOp::Mul { dst: 7, a: 5, b: 6 });
-        instructions.push(VmOp::Mul { dst: 8, a: 7, b: 4 });
+        instructions.push(VmOp::LoadConst { dst: 5, val: 34.0 });
+        instructions.push(VmOp::Sub { dst: 6, a: 12, b: 5 });
+        instructions.push(VmOp::LoadConst { dst: 5, val: 0.61 });
+        instructions.push(VmOp::Mul { dst: 8, a: 6, b: 5 });
+        instructions.push(VmOp::Min { dst: 9, a: 7, b: 8 });
         instructions.push(VmOp::Clamp {
             dst: 13,
-            src: 8,
+            src: 9,
             lo: MIN_LOOKAHEAD_NODES as f32,
             hi: MAX_LOOKAHEAD_NODES as f32,
         });
@@ -1279,11 +1349,13 @@ impl SynthesizedAstGenome {
             });
         }
 
+        let pruned = simplify_and_prune_vm_instructions(instructions);
+
         PolicyProgram {
             policy_id,
             generation,
             author: "qwen2.5-coder-apk-ring".to_string(),
-            instructions,
+            instructions: pruned,
         }
     }
 }
@@ -1444,8 +1516,9 @@ impl CollaborativePolicySynthesizer {
             ((inputs.upload_mbps.max(0.25) * 112_500.0 * (tick_ms / 1000.0)) as usize).max(256);
 
         let bytes_per_node = 3 * estimate_packet_wire_bytes(1536, bits);
-        let lookahead = ((inputs.upload_mbps * tick_ms * g.bdp_node_scale * inputs.ema_accept_rate)
-            .round() as isize)
+        let comp_cap = (tick_ms - 34.0) * 0.61;
+        let bdp_cap = inputs.upload_mbps * tick_ms * g.bdp_node_scale;
+        let lookahead = (comp_cap.min(bdp_cap).round() as isize)
             .clamp(MIN_LOOKAHEAD_NODES as isize, MAX_LOOKAHEAD_NODES as isize)
             as usize;
         let (node_cnt, wire_bytes, exp_toks) = expected_sequoia_tree_tokens(
@@ -1509,12 +1582,12 @@ impl CollaborativePolicySynthesizer {
 
         let mut base_score = eval_obj(&g);
 
-        // 1. Finite-difference probe on calm/burst RTT coefficients
-        for delta_rtt in [-0.035f32, 0.035f32] {
+        // 1. Finite-difference probe on calm/burst RTT coefficients (including fast 80-115ms 6-bit speculative regime)
+        for delta_rtt in [-0.045f32, -0.020f32, 0.030f32] {
             let mut probe = g;
-            probe.calm_rtt_coeff = (g.calm_rtt_coeff + delta_rtt).clamp(0.08, 0.36);
+            probe.calm_rtt_coeff = (g.calm_rtt_coeff + delta_rtt).clamp(0.072, 0.34);
             probe.burst_rtt_coeff =
-                (g.burst_rtt_coeff + delta_rtt).clamp(probe.calm_rtt_coeff + 0.01, 0.44);
+                (g.burst_rtt_coeff + delta_rtt).clamp(probe.calm_rtt_coeff + 0.01, 0.42);
             let s = eval_obj(&probe);
             if s > base_score + 0.25 {
                 g = probe;
@@ -1523,9 +1596,9 @@ impl CollaborativePolicySynthesizer {
         }
 
         // 2. Finite-difference probe on BDP lookahead scale
-        for delta_bdp in [-0.006f32, 0.008f32] {
+        for delta_bdp in [-0.005f32, 0.009f32] {
             let mut probe = g;
-            probe.bdp_node_scale = (g.bdp_node_scale + delta_bdp).clamp(0.006, 0.048);
+            probe.bdp_node_scale = (g.bdp_node_scale + delta_bdp).clamp(0.010, 0.055);
             let s = eval_obj(&probe);
             if s > base_score + 0.20 {
                 g = probe;
@@ -1533,10 +1606,10 @@ impl CollaborativePolicySynthesizer {
             }
         }
 
-        // 3. Finite-difference probe on GGPO rollback threshold around 0.975 knee
-        for delta_rb in [-0.004f32, 0.004f32] {
+        // 3. Finite-difference probe on GGPO rollback threshold around 0.9745-0.976 zero-penalty knee
+        for delta_rb in [-0.004f32, 0.003f32] {
             let mut probe = g;
-            probe.rollback_threshold = (g.rollback_threshold + delta_rb).clamp(0.968, 0.986);
+            probe.rollback_threshold = (g.rollback_threshold + delta_rb).clamp(0.9735, 0.985);
             let s = eval_obj(&probe);
             if s > base_score + 0.15 {
                 g = probe;
@@ -1776,20 +1849,20 @@ impl CollaborativePolicySynthesizer {
             }
         }
 
-        // Enforce 0.965 Anchor Outlier Quantization Prior (masking out 2-bit outlier collapse and
-        // wire-bloated 8-bit levels in favor of high-beta 4-bit/6-bit Pareto quantization).
+        // Prefer 6-bit high-beta quantization on WAN/Cellular so 4-hop outlier cosine >= 0.9997
+        // unlocks zero-penalty GGPO speculative commits even at fast 80-110ms metronome ticks!
         let _ = neg_filter;
-        let bit_pool: &[f32] = &[4.0, 6.0];
+        let bit_pool: &[f32] = &[4.0, 6.0, 6.0, 6.0];
         let q_idx = ((tok_unit(0, &mut self.rng) * (bit_pool.len() as f32)) as usize)
             .min(bit_pool.len() - 1);
         let q_bits = bit_pool[q_idx];
-        let error_beta = 0.64 + 0.33 * tok_unit(1, &mut self.rng);
-        let jitter_ratio_gate = 0.08 + 0.28 * tok_unit(2, &mut self.rng);
-        let calm_rtt_coeff = 0.11 + 0.25 * tok_unit(3, &mut self.rng);
-        let burst_rtt_coeff = (calm_rtt_coeff + 0.03 + 0.16 * tok_unit(4, &mut self.rng)).min(0.44);
-        let jit_coeff = 0.12 + 0.64 * tok_unit(5, &mut self.rng);
-        let bdp_node_scale = 0.006 + 0.030 * tok_unit(6, &mut self.rng);
-        let rollback_threshold = 0.966 + 0.022 * tok_unit(7, &mut self.rng);
+        let error_beta = 0.76 + 0.215 * tok_unit(1, &mut self.rng);
+        let jitter_ratio_gate = 0.08 + 0.26 * tok_unit(2, &mut self.rng);
+        let calm_rtt_coeff = 0.075 + 0.22 * tok_unit(3, &mut self.rng);
+        let burst_rtt_coeff = (calm_rtt_coeff + 0.02 + 0.14 * tok_unit(4, &mut self.rng)).min(0.38);
+        let jit_coeff = 0.08 + 0.52 * tok_unit(5, &mut self.rng);
+        let bdp_node_scale = 0.012 + 0.036 * tok_unit(6, &mut self.rng);
+        let rollback_threshold = 0.972 + 0.014 * tok_unit(7, &mut self.rng);
 
         SynthesizedAstGenome {
             q_bits,
