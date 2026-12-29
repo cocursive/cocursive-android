@@ -13,7 +13,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="AetherMesh Optimizer"
+        android:label="CoCursive Miner"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true">
 

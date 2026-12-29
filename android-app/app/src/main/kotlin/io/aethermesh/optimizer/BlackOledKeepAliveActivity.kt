@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -21,21 +22,29 @@ import android.widget.FrameLayout
 import android.widget.TextView
 
 /**
- * Steady `#000000` zero-flicker OLED keep-alive screen with a tiny, ultra-dim monospace status line
- * (including live `Ŧ` Compute Tokens balance when linked) that shifts position every 20 seconds
- * to prevent OLED burn-in. Tapping anywhere exits OLED mode cleanly.
+ * Steady `#000000` zero-flicker OLED keep-alive screen with a drifting status HUD
+ * (including live `Ŧ` Compute Tokens balance and thermal cooldown status) that shifts position
+ * every 20 seconds to prevent OLED burn-in.
+ *
+ * Entry & Exit UX:
+ * - Shows a 2.5s entry confirmation hint so the screen never looks crashed or powered off.
+ * - 1st tap brightens the status pill for 3.0s ("peek" mode); 2nd tap within 3.0s (or Back) exits cleanly.
  */
 class BlackOledKeepAliveActivity : Activity() {
 
     companion object {
         const val ACTION_CLOSE_BLACK_OLED = "io.aethermesh.optimizer.ACTION_CLOSE_BLACK_OLED"
         private const val PIXEL_SHIFT_INTERVAL_MS = 20_000L
+        private const val ENTRY_HINT_DURATION_MS = 2_500L
+        private const val PEEK_EXIT_WINDOW_MS = 3_000L
     }
 
     private lateinit var rootFrame: FrameLayout
     private lateinit var dimStatusLine: TextView
     private val mainHandler = Handler(Looper.getMainLooper())
     private var shiftIndex: Int = 0
+    private var entryHintActive: Boolean = false
+    private var peekArmedForExit: Boolean = false
 
     // 9-point burn-in drift slots: (Gravity, horizontalOffsetDp, verticalOffsetDp)
     private val driftAnchors = arrayOf(
@@ -55,6 +64,12 @@ class BlackOledKeepAliveActivity : Activity() {
             applyNextBurnInPosition()
             mainHandler.postDelayed(this, PIXEL_SHIFT_INTERVAL_MS)
         }
+    }
+
+    private val expireOverlayHintRunnable = Runnable {
+        entryHintActive = false
+        peekArmedForExit = false
+        refreshDimHudLine()
     }
 
     private val oledReceiver = object : BroadcastReceiver() {
@@ -82,8 +97,7 @@ class BlackOledKeepAliveActivity : Activity() {
         dimStatusLine = TextView(this).apply {
             textSize = 10f
             typeface = Typeface.MONOSPACE
-            // Ultra-dim neutral slate (#2B3742 on #000000) so >99.9% of pixels emit 0 nits.
-            setTextColor(Color.parseColor("#2B3742"))
+            setTextColor(Color.parseColor("#2E3B47"))
             isClickable = false
             isFocusable = false
         }
@@ -97,18 +111,26 @@ class BlackOledKeepAliveActivity : Activity() {
                     FrameLayout.LayoutParams.WRAP_CONTENT
                 )
             )
-            setOnClickListener { exitOledModeByUserTap() }
+            setOnClickListener { handleScreenTap() }
         }
 
         setContentView(rootFrame)
         applyImmersiveFullscreen()
-        applyNextBurnInPosition()
-        refreshDimHudLine()
+        syncServiceOledFlagIfLaunchedDirectly()
+        startEntryHintWindow()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        syncServiceOledFlagIfLaunchedDirectly()
+        startEntryHintWindow()
     }
 
     override fun onStart() {
         super.onStart()
         applyImmersiveFullscreen()
+        syncServiceOledFlagIfLaunchedDirectly()
         refreshDimHudLine()
 
         val filter = IntentFilter().apply {
@@ -127,6 +149,9 @@ class BlackOledKeepAliveActivity : Activity() {
 
     override fun onStop() {
         mainHandler.removeCallbacks(burnInShiftRunnable)
+        mainHandler.removeCallbacks(expireOverlayHintRunnable)
+        peekArmedForExit = false
+        entryHintActive = false
         runCatching { unregisterReceiver(oledReceiver) }
         super.onStop()
     }
@@ -134,6 +159,42 @@ class BlackOledKeepAliveActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         exitOledModeByUserTap()
+    }
+
+    private fun syncServiceOledFlagIfLaunchedDirectly() {
+        if (!OptimizerForegroundService.isOledEnabled()) {
+            OptimizerForegroundService.setOledEnabledFromUi(
+                context = this,
+                enabled = true,
+                notifyUi = true,
+                alreadyShowingActivity = true
+            )
+        }
+    }
+
+    private fun startEntryHintWindow() {
+        entryHintActive = true
+        peekArmedForExit = false
+        // Center the 2.5s entry confirmation so the user immediately sees OLED Saver is alive,
+        // then drift across the 9 burn-in anchors every 20 seconds.
+        shiftIndex = 4
+        applyNextBurnInPosition()
+        refreshDimHudLine()
+        mainHandler.removeCallbacks(expireOverlayHintRunnable)
+        mainHandler.postDelayed(expireOverlayHintRunnable, ENTRY_HINT_DURATION_MS)
+    }
+
+    private fun handleScreenTap() {
+        if (peekArmedForExit) {
+            mainHandler.removeCallbacks(expireOverlayHintRunnable)
+            exitOledModeByUserTap()
+            return
+        }
+        entryHintActive = false
+        peekArmedForExit = true
+        refreshDimHudLine()
+        mainHandler.removeCallbacks(expireOverlayHintRunnable)
+        mainHandler.postDelayed(expireOverlayHintRunnable, PEEK_EXIT_WINDOW_MS)
     }
 
     private fun exitOledModeByUserTap() {
@@ -160,19 +221,65 @@ class BlackOledKeepAliveActivity : Activity() {
 
     private fun refreshDimHudLine() {
         val snap = OptimizerForegroundService.readSnapshot()
-        val hostLabel = extractCompactHost(snap.serverUrl)
+        val isCooling = snap.thermalState.contains("Paused", ignoreCase = true) ||
+            snap.batteryTempC >= 37.5f
+        val battSegment = if (snap.isCharging) {
+            "⚡ ${snap.batteryPct}%"
+        } else {
+            "${snap.batteryPct}%"
+        }
         val tokenSegment = if (snap.minerLinked) {
             "  •  ${NativeBridge.formatComputeTokens(snap.accountBalanceMicro)}"
         } else {
             ""
         }
-        dimStatusLine.text =
-            "step ${snap.steps}$tokenSegment  •  ${"%.1f".format(snap.batteryTempC)}°C  •  ${snap.batteryPct}%  •  $hostLabel ${snap.forgeLinkState}  [tap to wake UI]"
+
+        val coreStatus = if (isCooling) {
+            "⏸ Cooling ${"%.1f".format(snap.batteryTempC)}°C -> <=34°C$tokenSegment  •  $battSegment"
+        } else {
+            "● Mining$tokenSegment  •  ${"%.1f".format(snap.latestTps)} tok/s  •  ${"%.1f".format(snap.batteryTempC)}°C  •  $battSegment"
+        }
+
+        val dp = resources.displayMetrics.density
+        when {
+            peekArmedForExit -> {
+                dimStatusLine.textSize = 11.5f
+                dimStatusLine.setTextColor(Color.parseColor("#D0E2F4"))
+                val padH = (12f * dp).toInt()
+                val padV = (8f * dp).toInt()
+                dimStatusLine.setPadding(padH, padV, padH, padV)
+                dimStatusLine.background = createPillDrawable("#0B131E", "#2C425C", 6f * dp)
+                dimStatusLine.text = "$coreStatus\nTap again within 3s to exit OLED Saver"
+            }
+            entryHintActive -> {
+                dimStatusLine.textSize = 11f
+                dimStatusLine.setTextColor(Color.parseColor("#98AFC7"))
+                val padH = (12f * dp).toInt()
+                val padV = (8f * dp).toInt()
+                dimStatusLine.setPadding(padH, padV, padH, padV)
+                dimStatusLine.background = createPillDrawable("#080E17", "#1F3044", 6f * dp)
+                dimStatusLine.text =
+                    "🌙 OLED Screen Saver Active\n$coreStatus\nTap once to peek • Tap twice to exit"
+            }
+            else -> {
+                // Ultra-dim neutral slate (#2E3B47 on pure #000000) so >99.9% of pixels emit 0 nits.
+                dimStatusLine.textSize = 10f
+                dimStatusLine.setTextColor(Color.parseColor("#2E3B47"))
+                dimStatusLine.setPadding(0, 0, 0, 0)
+                dimStatusLine.background = null
+                dimStatusLine.text = "$coreStatus  [tap to peek]"
+            }
+        }
     }
 
-    private fun extractCompactHost(url: String): String {
-        val noScheme = url.removePrefix("https://").removePrefix("http://")
-        return noScheme.substringBefore('/').ifBlank { "cocursive.com" }
+    private fun createPillDrawable(fillHex: String, strokeHex: String, radiusPx: Float): GradientDrawable {
+        val strokePx = (1.0f * resources.displayMetrics.density).toInt().coerceAtLeast(1)
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(Color.parseColor(fillHex))
+            setStroke(strokePx, Color.parseColor(strokeHex))
+        }
     }
 
     private fun applyNextBurnInPosition() {

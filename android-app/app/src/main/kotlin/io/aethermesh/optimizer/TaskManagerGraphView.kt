@@ -17,7 +17,7 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Zero-dependency Windows Task Manager style 60-tick scrolling HiDPI Canvas telemetry graph.
+ * Zero-dependency 60-step scrolling HiDPI Canvas telemetry graph.
  * Pre-allocates all Paint, Path, and FloatArray buffers so `onDraw` performs zero GC allocations
  * and keeps total UI footprint well below 8 MB on legacy 1 GB RAM Android phones.
  */
@@ -52,7 +52,7 @@ class TaskManagerGraphView(
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#0E1420")
+        color = Color.parseColor("#0E1522")
     }
 
     private val plotBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -63,13 +63,13 @@ class TaskManagerGraphView(
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = max(1f, 1.0f * density)
-        color = Color.parseColor("#233247")
+        color = Color.parseColor("#213044")
     }
 
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = max(1f, 0.85f * density)
-        color = Color.parseColor("#1A2638")
+        color = Color.parseColor("#182436")
         pathEffect = DashPathEffect(floatArrayOf(3f * density, 3f * density), 0f)
     }
 
@@ -98,9 +98,9 @@ class TaskManagerGraphView(
     }
 
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textSize = sp(10.5f)
-        color = Color.parseColor("#C7D2E0")
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        textSize = sp(11.0f)
+        color = Color.parseColor("#D0DAE8")
     }
 
     private val statsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -157,7 +157,7 @@ class TaskManagerGraphView(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val desiredHeightPx = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
-            144f,
+            136f,
             resources.displayMetrics
         ).toInt()
         val width = MeasureSpec.getSize(widthMeasureSpec)
@@ -175,7 +175,7 @@ class TaskManagerGraphView(
         val h = height.toFloat()
         if (w <= 8f || h <= 8f) return
 
-        val pad = 8f * density
+        val pad = 9f * density
         val headerHeight = 22f * density
         cardRect.set(1f, 1f, w - 1f, h - 1f)
         plotRect.set(
@@ -195,7 +195,7 @@ class TaskManagerGraphView(
             if (v > maxVal) maxVal = v
         }
 
-        // Dynamic emerald -> amber -> coral thermal alert tinting near 37.5C throttle line.
+        // Dynamic emerald -> amber -> coral thermal alert tinting near 37.5C auto-pause line.
         val activeColor = if (throttleWarningStart != null && sampleCount > 0) {
             val limit = throttleLineValue ?: (throttleWarningStart + 2.0f)
             when {
@@ -213,14 +213,14 @@ class TaskManagerGraphView(
         borderPaint.color = if (throttleLineValue != null && sampleCount > 0 && currentVal >= (throttleWarningStart ?: 35.5f)) {
             Color.parseColor("#6E4B26")
         } else {
-            Color.parseColor("#233247")
+            Color.parseColor("#213044")
         }
 
-        val cornerR = 4f * density
+        val cornerR = 8f * density
         canvas.drawRoundRect(cardRect, cornerR, cornerR, bgPaint)
         canvas.drawRect(plotRect, plotBgPaint)
 
-        // Draw 4 horizontal x 6 vertical dotted Task Manager gridlines.
+        // Draw 4 horizontal x 6 vertical dotted gridlines.
         val hRows = 4
         for (r in 1 until hRows) {
             val gy = plotRect.top + (plotRect.height() * r) / hRows.toFloat()
@@ -240,20 +240,20 @@ class TaskManagerGraphView(
         }
         val ySpan = max(1e-3f, yHigh - yLow)
 
-        // Optional 37.5C dashed horizontal throttle reference line.
+        // Optional 37.5C dashed horizontal auto-pause reference line.
         if (throttleLineValue != null && throttleLineValue in yLow..yHigh) {
             val frac = (throttleLineValue - yLow) / ySpan
             val ty = plotRect.bottom - frac * plotRect.height()
             canvas.drawLine(plotRect.left, ty, plotRect.right, ty, thresholdPaint)
             canvas.drawText(
-                "${"%.1f".format(throttleLineValue)}$unitSuffix THROTTLE",
+                "${"%.1f".format(throttleLineValue)}$unitSuffix AUTO-PAUSE",
                 plotRect.left + 4f * density,
                 max(plotRect.top + 10f * density, ty - 3f * density),
                 thresholdLabelPaint
             )
         }
 
-        // Render 60-tick right-aligned scrolling Task Manager area + polyline.
+        // Render 60-step right-aligned scrolling area + polyline.
         if (sampleCount > 0) {
             if (cachedShaderHeight != plotRect.height() || cachedShaderColor != activeColor) {
                 cachedShaderHeight = plotRect.height()
@@ -311,7 +311,6 @@ class TaskManagerGraphView(
             }
 
             if (sampleCount == 1) {
-                // Draw subtle horizontal tick marker when only 1 sample has arrived.
                 val leftStub = max(plotRect.left, firstX - stepX)
                 strokePath.moveTo(leftStub, lastY)
                 strokePath.lineTo(lastX, lastY)
@@ -331,7 +330,7 @@ class TaskManagerGraphView(
             canvas.drawCircle(lastX, lastY, 2.6f * density, dotPaint)
         }
 
-        // Plot frame &Task-Manager header/footer labels.
+        // Plot frame & header/footer labels.
         canvas.drawRect(plotRect, gridPaint)
         canvas.drawRoundRect(cardRect, cornerR, cornerR, borderPaint)
 
@@ -341,11 +340,11 @@ class TaskManagerGraphView(
         val statsText = if (sampleCount > 0) {
             "${"%.1f".format(currentVal)}$unitSuffix  [min ${"%.1f".format(minVal)} | max ${"%.1f".format(maxVal)}]"
         } else {
-            "--$unitSuffix  [waiting 60s window]"
+            "0.0$unitSuffix  [waiting for 1st batch]"
         }
         canvas.drawText(statsText, plotRect.right, headerBaseline, statsPaint)
 
-        // Scale bounds & 60-tick horizon footer.
+        // Scale bounds & 60-step horizon footer.
         canvas.drawText(
             "${"%.0f".format(yHigh)}$unitSuffix",
             plotRect.right - 3f * density,
@@ -353,13 +352,13 @@ class TaskManagerGraphView(
             axisLabelPaint
         )
         canvas.drawText(
-            "60 ticks",
-            plotRect.left + 34f * density,
+            "last 60 steps",
+            plotRect.left + 58f * density,
             h - 3.5f * density,
             axisLabelPaint
         )
         canvas.drawText(
-            "NOW (0s)",
+            "NOW",
             plotRect.right,
             h - 3.5f * density,
             axisLabelPaint

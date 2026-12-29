@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
@@ -33,6 +34,12 @@ class OptimizerForegroundService : Service() {
         val isLinked: Boolean get() = workerToken.isNotBlank() && accountHandle.isNotBlank()
     }
 
+    data class BatteryReading(
+        val tempC: Float,
+        val pct: Int,
+        val isCharging: Boolean
+    )
+
     data class TelemetrySnapshot(
         val serviceRunning: Boolean,
         val oledEnabled: Boolean,
@@ -47,6 +54,7 @@ class OptimizerForegroundService : Service() {
         val anchorCosine: Float,
         val batteryTempC: Float,
         val batteryPct: Int,
+        val isCharging: Boolean,
         val thermalState: String,
         val vaultSizeDecimalMb: Double,
         val minerLinked: Boolean,
@@ -70,12 +78,14 @@ class OptimizerForegroundService : Service() {
         const val ACTION_STOP_RING = "io.aethermesh.optimizer.ACTION_STOP_RING"
         const val ACTION_UPDATE_OLED_MODE = "io.aethermesh.optimizer.ACTION_UPDATE_OLED_MODE"
         const val ACTION_RELOAD_MINER_AUTH = "io.aethermesh.optimizer.ACTION_RELOAD_MINER_AUTH"
+        const val ACTION_REFRESH_NOTIFICATION = "io.aethermesh.optimizer.ACTION_REFRESH_NOTIFICATION"
         const val ACTION_STATUS_BROADCAST = "io.aethermesh.optimizer.ACTION_STATUS_BROADCAST"
         const val ACTION_OLED_STATE_CHANGED = "io.aethermesh.optimizer.ACTION_OLED_STATE_CHANGED"
 
         const val EXTRA_SERVER_URL = "extra_server_url"
         const val EXTRA_WEBHOOK_URL = "extra_webhook_url"
         const val EXTRA_FORCE_OLED_PANEL = "extra_force_oled_panel"
+        const val EXTRA_OLED_ALREADY_VISIBLE = "extra_oled_already_visible"
         const val EXTRA_STATUS_JSON = "extra_status_json"
 
         private const val MINER_PREFS_NAME = "cocursive_miner_vault"
@@ -86,8 +96,13 @@ class OptimizerForegroundService : Service() {
         private const val KEY_ACCOUNT_BALANCE_MICRO = "account_balance_micro"
         private const val KEY_DEVICE_EARNED_MICRO = "device_earned_micro"
         private const val KEY_SAVED_SERVER_URL = "saved_server_url"
+        private const val KEY_SAVED_WEBHOOK_URL = "saved_webhook_url"
+        private const val KEY_NOTIF_PROMPTED_ONCE = "notif_prompted_once"
 
         private const val RING_HISTORY_CAPACITY = 60
+        private const val REQ_NOTIF_OPEN_APP = 100
+        private const val REQ_NOTIF_PAUSE_MINING = 101
+        private const val REQ_NOTIF_OLED_ACTION = 102
 
         private val serviceRunningFlag = AtomicBoolean(false)
         private val oledEnabledFlag = AtomicBoolean(false)
@@ -104,6 +119,7 @@ class OptimizerForegroundService : Service() {
         private var anchorCosineVar: Float = 0f
         private var batteryTempCVar: Float = 30.0f
         private var batteryPctVar: Int = 65
+        private var batteryChargingVar: Boolean = false
         private var thermalStateVar: String = "ActiveCompute"
         private var vaultDecimalMbVar: Double = 0.0
 
@@ -128,6 +144,23 @@ class OptimizerForegroundService : Service() {
 
         fun defaultDeviceNodeId(): String =
             "${Build.MODEL.replace(' ', '_')}_${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm"}"
+
+        fun probeBatteryState(context: Context): BatteryReading {
+            val status = context.applicationContext.registerReceiver(
+                null,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            )
+            val tenths = status?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
+            val level = status?.getIntExtra(BatteryManager.EXTRA_LEVEL, 65) ?: 65
+            val scale = (status?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100).coerceAtLeast(1)
+            val pct = ((level * 100) / scale).coerceIn(0, 100)
+            val statusCode = status?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val plugged = status?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            val charging = plugged != 0 ||
+                statusCode == BatteryManager.BATTERY_STATUS_CHARGING ||
+                statusCode == BatteryManager.BATTERY_STATUS_FULL
+            return BatteryReading(tenths / 10.0f, pct, charging)
+        }
 
         /**
          * Reads private `Context.MODE_PRIVATE` miner credentials without exposing `worker_token`
@@ -188,6 +221,35 @@ class OptimizerForegroundService : Service() {
                 .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_SAVED_SERVER_URL, clean)
+                .apply()
+        }
+
+        fun loadSavedWebhookUrl(context: Context): String {
+            val prefs = context.applicationContext.getSharedPreferences(
+                MINER_PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            return prefs.getString(KEY_SAVED_WEBHOOK_URL, "")?.trim().orEmpty()
+        }
+
+        fun saveWebhookUrl(context: Context, url: String) {
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SAVED_WEBHOOK_URL, url.trim())
+                .apply()
+        }
+
+        fun hasPromptedNotificationPermission(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_NOTIF_PROMPTED_ONCE, false)
+
+        fun markNotificationPermissionPrompted(context: Context) {
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_NOTIF_PROMPTED_ONCE, true)
                 .apply()
         }
 
@@ -290,7 +352,12 @@ class OptimizerForegroundService : Service() {
             }
         }
 
-        fun setOledEnabledFromUi(context: Context, enabled: Boolean, notifyUi: Boolean) {
+        fun setOledEnabledFromUi(
+            context: Context,
+            enabled: Boolean,
+            notifyUi: Boolean,
+            alreadyShowingActivity: Boolean = false
+        ) {
             oledEnabledFlag.set(enabled)
             if (notifyUi) {
                 val syncIntent = Intent(ACTION_OLED_STATE_CHANGED).apply {
@@ -303,6 +370,7 @@ class OptimizerForegroundService : Service() {
                 val svcIntent = Intent(context, OptimizerForegroundService::class.java).apply {
                     action = ACTION_UPDATE_OLED_MODE
                     putExtra(EXTRA_FORCE_OLED_PANEL, enabled)
+                    putExtra(EXTRA_OLED_ALREADY_VISIBLE, alreadyShowingActivity)
                 }
                 runCatching { context.startService(svcIntent) }
             }
@@ -334,6 +402,7 @@ class OptimizerForegroundService : Service() {
                 anchorCosine = anchorCosineVar,
                 batteryTempC = batteryTempCVar,
                 batteryPct = batteryPctVar,
+                isCharging = batteryChargingVar,
                 thermalState = thermalStateVar,
                 vaultSizeDecimalMb = vaultDecimalMbVar,
                 minerLinked = minerLinkedVar,
@@ -368,6 +437,10 @@ class OptimizerForegroundService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile
     private var blackOledShowing: Boolean = false
+    @Volatile
+    private var lastNotificationTitle: String = "CoCursive Miner • Active"
+    @Volatile
+    private var lastNotificationBody: String = "Starting phone compute..."
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -385,13 +458,33 @@ class OptimizerForegroundService : Service() {
             }
             ACTION_UPDATE_OLED_MODE -> {
                 val wantOled = intent.getBooleanExtra(EXTRA_FORCE_OLED_PANEL, oledEnabledFlag.get())
+                val alreadyVisible = intent.getBooleanExtra(EXTRA_OLED_ALREADY_VISIBLE, false)
                 oledEnabledFlag.set(wantOled)
+                if (alreadyVisible && wantOled) {
+                    blackOledShowing = true
+                }
+                sendBroadcast(
+                    Intent(ACTION_OLED_STATE_CHANGED).apply {
+                        setPackage(packageName)
+                        putExtra(EXTRA_FORCE_OLED_PANEL, wantOled)
+                    }
+                )
                 if (NativeBridge.isNativeLoaded() && running.get()) {
                     runCatching {
                         NativeBridge.nativeUpdateRuntimeConfig(activeServerUrlRef.get(), wantOled)
                     }
                 }
-                syncBlackOledKeepAlive(wantOled && running.get() && lastAllowCompute.get())
+                // Keep OLED Saver open across both active compute AND thermal cooldown ticks.
+                syncBlackOledKeepAlive(wantOled && running.get())
+                if (running.get()) {
+                    updateNotification(lastNotificationTitle, lastNotificationBody)
+                }
+                return if (running.get()) START_STICKY else START_NOT_STICKY
+            }
+            ACTION_REFRESH_NOTIFICATION -> {
+                if (running.get()) {
+                    updateNotification(lastNotificationTitle, lastNotificationBody)
+                }
                 return if (running.get()) START_STICKY else START_NOT_STICKY
             }
             ACTION_RELOAD_MINER_AUTH -> {
@@ -419,9 +512,14 @@ class OptimizerForegroundService : Service() {
         val serverUrl = intent?.getStringExtra(EXTRA_SERVER_URL)
             ?.trim()
             ?.takeIf { it.isNotBlank() }
-            ?: activeServerUrlRef.get().takeIf { it.isNotBlank() }
-            ?: "https://cocursive.com"
-        val webhookUrl = intent?.getStringExtra(EXTRA_WEBHOOK_URL)?.trim()
+            ?: loadSavedServerUrl(this)
+        val webhookUrl = if (intent != null && intent.hasExtra(EXTRA_WEBHOOK_URL)) {
+            intent.getStringExtra(EXTRA_WEBHOOK_URL)?.trim().orEmpty().also {
+                saveWebhookUrl(this, it)
+            }
+        } else {
+            loadSavedWebhookUrl(this)
+        }
         val oledRequested = if (intent != null && intent.hasExtra(EXTRA_FORCE_OLED_PANEL)) {
             intent.getBooleanExtra(EXTRA_FORCE_OLED_PANEL, false)
         } else {
@@ -431,7 +529,12 @@ class OptimizerForegroundService : Service() {
         saveServerUrl(this, serverUrl)
         oledEnabledFlag.set(oledRequested)
 
-        promoteToSpecialUseForeground("Connecting to $serverUrl & LAN Optimizer Ring...")
+        val compactHost = serverUrl.removePrefix("https://").removePrefix("http://")
+            .substringBefore('/').ifBlank { "cocursive.com" }
+        promoteToSpecialUseForeground(
+            titleText = "CoCursive Miner • Starting",
+            contentText = "Connecting to $compactHost..."
+        )
         acquireRadioAndCpuLocks()
 
         if (running.compareAndSet(false, true)) {
@@ -439,7 +542,7 @@ class OptimizerForegroundService : Service() {
             synchronized(telemetryLock) {
                 forgeLinkStateVar = "SYNCING"
             }
-            startOptimizerLoop(serverUrl, webhookUrl, oledRequested, startId)
+            startOptimizerLoop(serverUrl, webhookUrl.takeIf { it.isNotBlank() }, oledRequested, startId)
         } else {
             if (NativeBridge.isNativeLoaded()) {
                 val creds = loadMinerCredentials(this)
@@ -451,7 +554,7 @@ class OptimizerForegroundService : Service() {
                 val upd = NativeBridge.nativeUpdateRuntimeConfig(serverUrl, oledRequested)
                 ingestAndBroadcastJson(upd, pushGraphPoint = false)
             }
-            syncBlackOledKeepAlive(oledRequested && lastAllowCompute.get())
+            syncBlackOledKeepAlive(oledRequested && running.get())
         }
         return START_STICKY
     }
@@ -515,7 +618,10 @@ class OptimizerForegroundService : Service() {
             }
 
             while (running.get()) {
-                val (tempC, pct) = readBatteryTelemetry()
+                val batt = probeBatteryState(this)
+                val tempC = batt.tempC
+                val pct = batt.pct
+                val isCharging = batt.isCharging
                 var allowCompute = tempC < 37.5f
 
                 if (NativeBridge.isNativeLoaded()) {
@@ -526,6 +632,7 @@ class OptimizerForegroundService : Service() {
                     synchronized(telemetryLock) {
                         batteryTempCVar = tempC
                         batteryPctVar = pct
+                        batteryChargingVar = isCharging
                         thermalStateVar = parsed?.optString("thermal_state", thermalStateVar)
                             ?: thermalStateVar
                     }
@@ -534,28 +641,31 @@ class OptimizerForegroundService : Service() {
                     synchronized(telemetryLock) {
                         batteryTempCVar = tempC
                         batteryPctVar = pct
+                        batteryChargingVar = isCharging
                     }
                 }
 
-                // Keep BlackOledKeepAliveActivity steadily open across batch & sleep ticks (zero flicker).
-                syncBlackOledKeepAlive(oledEnabledFlag.get() && allowCompute && running.get())
+                // Keep BlackOledKeepAliveActivity steadily open across BOTH compute & thermal cooldown!
+                syncBlackOledKeepAlive(oledEnabledFlag.get() && running.get())
 
+                val powerPrefix = if (isCharging) "⚡ " else ""
                 if (allowCompute && NativeBridge.isNativeLoaded()) {
                     synchronized(telemetryLock) {
-                        if (forgeLinkStateVar == "IDLE") {
+                        if (forgeLinkStateVar == "IDLE" || forgeLinkStateVar == "STOPPED") {
                             forgeLinkStateVar = "SYNCING"
                         }
                     }
                     val stepResult = NativeBridge.nativeRunForgeOptimizationStep()
                     ingestAndBroadcastJson(stepResult, pushGraphPoint = true)
                     val snap = readSnapshot()
-                    val tokenClause = if (snap.minerLinked) {
-                        " • ${NativeBridge.formatComputeTokens(snap.accountBalanceMicro)}"
+                    val notifBody = if (snap.minerLinked) {
+                        "${NativeBridge.formatComputeTokens(snap.accountBalanceMicro)} (+${NativeBridge.formatComputeTokens(snap.deviceEarnedMicro)}) • ${"%.1f".format(snap.latestTps)} tok/s • ${"%.1f".format(tempC)}°C ($powerPrefix$pct%)"
                     } else {
-                        ""
+                        "Active • ${"%.1f".format(snap.latestTps)} tok/s • ${"%.1f".format(tempC)}°C ($powerPrefix$pct%)"
                     }
-                    updateNotificationText(
-                        "Step ${snap.steps}$tokenClause • ${"%.1f".format(snap.latestTps)} TPS • ${"%.1f".format(tempC)}°C ($pct%)"
+                    updateNotification(
+                        titleText = "CoCursive Miner • Active",
+                        contentText = notifBody
                     )
                 } else {
                     val pausePayload = JSONObject().apply {
@@ -564,13 +674,23 @@ class OptimizerForegroundService : Service() {
                         put("allow_compute", false)
                         put("temp_c", tempC.toDouble())
                         put("battery_pct", pct)
+                        put("battery_charging", isCharging)
                         put("thermal_state", "PausedCooldown")
                     }.toString()
                     ingestAndBroadcastJson(pausePayload, pushGraphPoint = true)
-                    updateNotificationText("Thermal Cooldown @ ${"%.1f".format(tempC)}°C (resumes <= 34.0°C)")
+                    val snap = readSnapshot()
+                    val balClause = if (snap.minerLinked) {
+                        "${NativeBridge.formatComputeTokens(snap.accountBalanceMicro)} • "
+                    } else {
+                        ""
+                    }
+                    updateNotification(
+                        titleText = "CoCursive Miner • Paused (Cooling)",
+                        contentText = "${balClause}Cooling ${"%.1f".format(tempC)}°C -> <=34.0°C ($powerPrefix$pct%)"
+                    )
                 }
 
-                syncBlackOledKeepAlive(oledEnabledFlag.get() && lastAllowCompute.get() && running.get())
+                syncBlackOledKeepAlive(oledEnabledFlag.get() && running.get())
 
                 try {
                     Thread.sleep(2500L)
@@ -646,6 +766,9 @@ class OptimizerForegroundService : Service() {
                 if (parsed.has("battery_pct") && !parsed.isNull("battery_pct")) {
                     batteryPctVar = parsed.optInt("battery_pct", batteryPctVar)
                 }
+                if (parsed.has("battery_charging") && !parsed.isNull("battery_charging")) {
+                    batteryChargingVar = parsed.optBoolean("battery_charging", batteryChargingVar)
+                }
                 if (parsed.has("thermal_state")) {
                     thermalStateVar = parsed.optString("thermal_state", thermalStateVar)
                 }
@@ -710,6 +833,7 @@ class OptimizerForegroundService : Service() {
             synchronized(telemetryLock) {
                 parsed.put("battery_temp_c", (batteryTempCVar * 10.0f).toInt() / 10.0)
                 parsed.put("battery_pct", batteryPctVar)
+                parsed.put("battery_charging", batteryChargingVar)
                 parsed.put("thermal_state", thermalStateVar)
                 parsed.put("oled_keep_alive_active", blackOledShowing)
             }
@@ -721,15 +845,25 @@ class OptimizerForegroundService : Service() {
     }
 
     private fun gracefulCheckpointAndStop(startId: Int) {
-        running.set(false)
+        val wasRunning = running.getAndSet(false)
         serviceRunningFlag.set(false)
+        if (oledEnabledFlag.getAndSet(false)) {
+            sendBroadcast(
+                Intent(ACTION_OLED_STATE_CHANGED).apply {
+                    setPackage(packageName)
+                    putExtra(EXTRA_FORCE_OLED_PANEL, false)
+                }
+            )
+        }
         synchronized(telemetryLock) {
-            forgeLinkStateVar = "STOPPED"
+            forgeLinkStateVar = "IDLE"
         }
         dismissBlackOledKeepAlive()
-        if (NativeBridge.isNativeLoaded()) {
+        if (wasRunning && NativeBridge.isNativeLoaded()) {
             val ckpt = NativeBridge.nativeCheckpointAndShutdown()
             ingestAndBroadcastJson(ckpt, pushGraphPoint = false)
+        } else {
+            broadcastStatus("{\"ok\":true,\"event\":\"stopped\"}")
         }
         releaseLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -768,16 +902,6 @@ class OptimizerForegroundService : Service() {
         )
     }
 
-    private fun readBatteryTelemetry(): Pair<Float, Int> {
-        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val status = registerReceiver(null, filter)
-        val tenths = status?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300
-        val level = status?.getIntExtra(BatteryManager.EXTRA_LEVEL, 55) ?: 55
-        val scale = (status?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100).coerceAtLeast(1)
-        val pct = ((level * 100) / scale).coerceIn(0, 100)
-        return Pair(tenths / 10.0f, pct)
-    }
-
     private fun detectSocIdentifier(): String {
         val socMfg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             "${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL}"
@@ -811,8 +935,10 @@ class OptimizerForegroundService : Service() {
         wakeLock = null
     }
 
-    private fun promoteToSpecialUseForeground(contentText: String) {
-        val notification = buildNotification(contentText)
+    private fun promoteToSpecialUseForeground(titleText: String, contentText: String) {
+        lastNotificationTitle = titleText
+        lastNotificationBody = contentText
+        val notification = buildNotification(titleText, contentText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val fgsMask = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -822,45 +948,94 @@ class OptimizerForegroundService : Service() {
         }
     }
 
-    private fun updateNotificationText(contentText: String) {
+    private fun updateNotification(titleText: String, contentText: String) {
+        lastNotificationTitle = titleText
+        lastNotificationBody = contentText
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-        nm?.notify(NOTIFICATION_ID, buildNotification(contentText))
+        nm?.notify(NOTIFICATION_ID, buildNotification(titleText, contentText))
     }
 
-    private fun buildNotification(contentText: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java)
-        val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
-        }
-        val pi = PendingIntent.getActivity(this, 0, openIntent, pendingFlags)
+    private fun buildNotification(titleText: String, contentText: String): Notification {
+        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val openPi = PendingIntent.getActivity(this, REQ_NOTIF_OPEN_APP, openIntent, pendingFlags)
+
+        val pauseIntent = Intent(this, OptimizerForegroundService::class.java).apply {
+            action = ACTION_STOP_RING
+        }
+        val pausePi = PendingIntent.getService(this, REQ_NOTIF_PAUSE_MINING, pauseIntent, pendingFlags)
+        val pauseAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+            "Pause",
+            pausePi
+        ).build()
+
+        // Launch BlackOledKeepAliveActivity directly via getActivity when enabling OLED Saver so
+        // Android 12-15 notification trampoline rules never block entering OLED mode from the shade.
+        val oledActive = oledEnabledFlag.get()
+        val oledAction = if (oledActive) {
+            val exitOledIntent = Intent(this, OptimizerForegroundService::class.java).apply {
+                action = ACTION_UPDATE_OLED_MODE
+                putExtra(EXTRA_FORCE_OLED_PANEL, false)
+            }
+            val exitOledPi = PendingIntent.getService(
+                this,
+                REQ_NOTIF_OLED_ACTION,
+                exitOledIntent,
+                pendingFlags
+            )
+            Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_view),
+                "Exit OLED",
+                exitOledPi
+            ).build()
+        } else {
+            val enterOledIntent = Intent(this, BlackOledKeepAliveActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                        or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        or Intent.FLAG_ACTIVITY_NO_ANIMATION
+                )
+            }
+            val enterOledPi = PendingIntent.getActivity(
+                this,
+                REQ_NOTIF_OLED_ACTION,
+                enterOledIntent,
+                pendingFlags
+            )
+            Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_lock_lock),
+                "OLED Saver",
+                enterOledPi
+            ).build()
+        }
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("CoCursive AetherMesh APK Ring")
-                .setContentText(contentText)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentIntent(pi)
-                .setOngoing(true)
-                .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("CoCursive AetherMesh APK Ring")
-                .setContentText(contentText)
-                .setSmallIcon(android.R.drawable.stat_notify_sync)
-                .setContentIntent(pi)
-                .setOngoing(true)
-                .build()
         }
+
+        return builder
+            .setContentTitle(titleText)
+            .setContentText(contentText)
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentIntent(openPi)
+            .setOngoing(true)
+            .addAction(pauseAction)
+            .addAction(oledAction)
+            .build()
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val chan = NotificationChannel(
                 CHANNEL_ID,
-                "CoCursive AetherMesh APK Ring",
+                "CoCursive Miner",
                 NotificationManager.IMPORTANCE_LOW
             )
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
