@@ -3,6 +3,7 @@
 resolver = "2"
 members = [
     "crates/apk-hardware-guard",
+    "crates/apk-mmap-coder",
 ]
 
 [workspace.package]

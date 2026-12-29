@@ -1,0 +1,12 @@
+# /crates/apk-mmap-coder/Cargo.toml
+[package]
+name = "apk-mmap-coder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+apk-hardware-guard = { path = "../apk-hardware-guard" }
+serde = { workspace = true }
+serde_json = { workspace = true }
