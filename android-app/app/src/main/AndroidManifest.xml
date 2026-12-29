@@ -1,5 +1,4 @@
 <!-- /android-app/app/src/main/AndroidManifest.xml -->
-<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
@@ -46,7 +45,7 @@
             android:foregroundServiceType="specialUse|connectedDevice">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="collaborative_lan_qwen_policy_optimizer_ring_ across_heterogeneous_phones" />
+                android:value="collaborative_lan_qwen_policy_optimizer_ring" />
         </service>
 
     </application>
