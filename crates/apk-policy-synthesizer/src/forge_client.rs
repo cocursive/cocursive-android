@@ -14,6 +14,8 @@ use std::time::Duration;
 
 /// Default WAN-resilient socket connect/read/write timeout (8,000 ms).
 pub const DEFAULT_FORGE_TIMEOUT_MS: u64 = 8_000;
+/// Strict upper bound (256 KiB) on inbound HTTP/1.1 response headers + body in JNI/NDK memory.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
 /// CoCursive Compute Token symbol (`Ŧ`, Unicode U+0166).
 pub const COMPUTE_TOKEN_SYMBOL: &str = "\u{0166}";
 /// Micro-token fixed-point denominator (`1 Ŧ = 1_000_000` micro-tokens).
@@ -259,7 +261,12 @@ fn split_authority_host_port(authority: &str) -> Result<(String, String, Option<
 
 fn is_private_or_localhost_host(host: &str) -> bool {
     let lower = host.trim().to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".test")
+        || lower.ends_with(".internal")
+    {
         return true;
     }
     if let Ok(ip4) = lower.parse::<Ipv4Addr>() {
@@ -282,11 +289,39 @@ fn is_private_or_localhost_host(host: &str) -> bool {
     false
 }
 
+/// Returns `true` ONLY for loopback endpoints permitted to carry `Authorization: Bearer ccw_...`
+/// over cleartext `http://` (`127.0.0.0/8`, `::1`, `localhost`, and Android emulator `10.0.2.2`).
+pub fn is_loopback_bearer_allowed_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower == "10.0.2.2" {
+        return true;
+    }
+    if let Ok(ip4) = lower.parse::<Ipv4Addr>() {
+        return ip4.is_loopback();
+    }
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    if let Ok(ip6) = unbracketed.parse::<Ipv6Addr>() {
+        return ip6.is_loopback();
+    }
+    false
+}
+
+/// Returns `true` if `Authorization: Bearer` may be transmitted to `ep`:
+/// - Always allowed over TLS (`https://`),
+/// - Over plaintext `http://`, strictly restricted to loopback (`127.0.0.1`, `localhost`, `10.0.2.2`, `::1`).
+pub fn endpoint_allows_bearer_token(ep: &ParsedForgeEndpoint) -> bool {
+    ep.is_https || is_loopback_bearer_allowed_host(&ep.host)
+}
+
 /// Normalizes a Forge server URL:
-/// - Preserves explicit `https://` or `http://` prefixes (stripping trailing `/`),
-/// - Defaults bare domain names (e.g. `cocursive.com`) to `https://`,
-/// - Defaults bare private/localhost IPs (`127.0.0.1`, `192.168.x.x`, `10.x.x.x`, `localhost`)
-///   or bare endpoints with non-443 custom ports (`domain:8080`, `192.168.1.5:8080`) to `http://`.
+/// - Defaults every non-loopback / non-RFC1918-private host to `https://` regardless of custom
+///   port (e.g. `cocursive.com:8443` -> `https://cocursive.com:8443`),
+/// - Upgrades accidental `http://` on public hosts to `https://`, preserving explicit `http://`
+///   only on local/test/RFC1918 endpoints (`127.0.0.1`, `localhost`, `10.x`, `192.168.x`, `172.16-31.x`, `.local`),
+/// - Defaults bare local/RFC1918 endpoints to `http://` and preserves explicit `https://` everywhere.
 pub fn normalize_forge_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -296,19 +331,21 @@ pub fn normalize_forge_base_url(raw: &str) -> String {
         return format!("https://{}", trimmed[8..].trim_end_matches('/'));
     }
     if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        return format!("http://{}", trimmed[7..].trim_end_matches('/'));
+        let rest = trimmed[7..].trim_end_matches('/');
+        let authority = rest.split('/').next().unwrap_or(rest);
+        let is_local = split_authority_host_port(authority)
+            .map(|(host_only, _, _)| is_private_or_localhost_host(&host_only))
+            .unwrap_or(false);
+        return if is_local {
+            format!("http://{rest}")
+        } else {
+            format!("https://{rest}")
+        };
     }
 
     let authority = trimmed.split('/').next().unwrap_or(trimmed);
     let scheme = match split_authority_host_port(authority) {
-        Ok((host_only, _, Some(port))) => {
-            if port == 443 && !is_private_or_localhost_host(&host_only) {
-                "https"
-            } else {
-                "http"
-            }
-        }
-        Ok((host_only, _, None)) => {
+        Ok((host_only, _, _)) => {
             if is_private_or_localhost_host(&host_only) {
                 "http"
             } else {
@@ -484,6 +521,13 @@ impl ForgeHttpClient {
         if self.worker_token.is_none() {
             return Err("worker_token is required for GET /api/miner/worker/status".to_string());
         }
+        let ep = parse_forge_endpoint(&self.base_url, "/api/miner/worker/status")?;
+        if !endpoint_allows_bearer_token(&ep) {
+            return Err(format!(
+                "refusing to transmit Authorization: Bearer token over non-loopback cleartext HTTP endpoint '{}'",
+                self.base_url
+            ));
+        }
         let (status, resp_body) =
             self.raw_request("GET", "/api/miner/worker/status", None, true)?;
         if status != 200 {
@@ -620,15 +664,17 @@ impl ForgeHttpClient {
         Err(last_err)
     }
 
-    fn raw_request(
+    /// Builds an outbound HTTP/1.1 request frame, automatically suppressing `Authorization: Bearer`
+    /// on any non-loopback cleartext `http://` endpoint so `ccw_...` secrets never traverse
+    /// unencrypted non-loopback links.
+    pub fn build_http11_request(
         &self,
+        ep: &ParsedForgeEndpoint,
         method: &str,
-        path: &str,
         json_body: Option<&str>,
         include_auth: bool,
-    ) -> Result<(u16, String), String> {
-        let ep = parse_forge_endpoint(&self.base_url, path)?;
-        let auth_header_line = if include_auth {
+    ) -> String {
+        let auth_header_line = if include_auth && endpoint_allows_bearer_token(ep) {
             match self.worker_token.as_deref() {
                 Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
                 None => String::new(),
@@ -637,19 +683,30 @@ impl ForgeHttpClient {
             String::new()
         };
 
-        let req = match json_body {
+        match json_body {
             Some(body) => format!(
-                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.0\r\n{auth_header_line}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.1\r\n{auth_header_line}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 ep.full_path,
                 ep.host_header,
                 body.len()
             ),
             None => format!(
-                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.0\r\n{auth_header_line}Accept: application/json\r\nConnection: close\r\n\r\n",
+                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.1\r\n{auth_header_line}Accept: application/json\r\nConnection: close\r\n\r\n",
                 ep.full_path,
                 ep.host_header
             ),
-        };
+        }
+    }
+
+    fn raw_request(
+        &self,
+        method: &str,
+        path: &str,
+        json_body: Option<&str>,
+        include_auth: bool,
+    ) -> Result<(u16, String), String> {
+        let ep = parse_forge_endpoint(&self.base_url, path)?;
+        let req = self.build_http11_request(&ep, method, json_body, include_auth);
 
         let mut tcp_stream = self.connect_tcp(&ep.host, ep.port)?;
 
@@ -667,7 +724,7 @@ impl ForgeHttpClient {
     }
 }
 
-fn exchange_http11_over_stream<S: Read + Write>(
+pub(crate) fn exchange_http11_over_stream<S: Read + Write>(
     stream: &mut S,
     req_bytes: &[u8],
 ) -> Result<(u16, String), String> {
@@ -688,6 +745,12 @@ fn exchange_http11_over_stream<S: Read + Write>(
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                if resp_bytes.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(format!(
+                        "HTTP response exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
+                        MAX_HTTP_RESPONSE_BYTES
+                    ));
+                }
                 resp_bytes.extend_from_slice(&chunk[..n]);
             }
             Err(e)
@@ -708,7 +771,20 @@ fn exchange_http11_over_stream<S: Read + Write>(
                 for line in hdr_txt.lines() {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            expected_content_len = v.trim().parse::<usize>().ok();
+                            let raw_clen = v.trim();
+                            let parsed_u64 = raw_clen.parse::<u64>().map_err(|_| {
+                                format!("invalid HTTP Content-Length header '{raw_clen}'")
+                            })?;
+                            let total_needed = (body_start as u64).saturating_add(parsed_u64);
+                            if parsed_u64 > (MAX_HTTP_RESPONSE_BYTES as u64)
+                                || total_needed > (MAX_HTTP_RESPONSE_BYTES as u64)
+                            {
+                                return Err(format!(
+                                    "HTTP Content-Length ({parsed_u64} bytes) exceeds MAX_HTTP_RESPONSE_BYTES ({} bytes)",
+                                    MAX_HTTP_RESPONSE_BYTES
+                                ));
+                            }
+                            expected_content_len = Some(parsed_u64 as usize);
                         } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
                             && v.to_ascii_lowercase().contains("chunked")
                         {
@@ -747,8 +823,14 @@ fn exchange_http11_over_stream<S: Read + Write>(
             .to_ascii_lowercase()
             .contains("transfer-encoding: chunked")
     {
-        decode_chunked_body(raw_body)
+        decode_chunked_body(raw_body)?
     } else {
+        if raw_body.len() > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTP response body exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
+                MAX_HTTP_RESPONSE_BYTES
+            ));
+        }
         raw_body.to_string()
     };
 
@@ -759,23 +841,38 @@ fn chunked_payload_complete(body: &[u8]) -> bool {
     body.ends_with(b"0\r\n\r\n")
 }
 
-fn decode_chunked_body(mut input: &str) -> String {
-    let mut out = String::new();
+fn decode_chunked_body(mut input: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(input.len().min(MAX_HTTP_RESPONSE_BYTES));
+    let mut saw_chunk = false;
     while let Some((len_hex, rest)) = input.split_once("\r\n") {
         let trimmed = len_hex.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(trimmed, 16) else {
+        if trimmed.is_empty() && !saw_chunk {
             break;
-        };
-        if chunk_len == 0 || rest.len() < chunk_len {
+        }
+        let chunk_len = usize::from_str_radix(trimmed, 16)
+            .map_err(|_| format!("malformed HTTP chunked length '{trimmed}'"))?;
+        saw_chunk = true;
+        if chunk_len > MAX_HTTP_RESPONSE_BYTES
+            || out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES
+        {
+            return Err(format!(
+                "HTTP chunked body exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
+                MAX_HTTP_RESPONSE_BYTES
+            ));
+        }
+        if chunk_len == 0 {
             break;
+        }
+        if rest.len() < chunk_len {
+            return Err("truncated HTTP chunked response body".to_string());
         }
         out.push_str(&rest[..chunk_len]);
         let after = &rest[chunk_len..];
         input = after.strip_prefix("\r\n").unwrap_or(after);
     }
-    if out.is_empty() {
-        input.to_string()
+    if !saw_chunk {
+        Ok(input.to_string())
     } else {
-        out
+        Ok(out)
     }
 }

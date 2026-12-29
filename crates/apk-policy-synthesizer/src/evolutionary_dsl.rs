@@ -1363,6 +1363,116 @@ impl SynthesizedAstGenome {
     }
 }
 
+/// Deterministic 64-bit FNV-1a fingerprint over Policy VM bytecode instructions,
+/// normalizing `-0.0` to `+0.0` so structurally identical programs always collide.
+pub fn hash_vm_instructions(instructions: &[VmOp]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+    #[inline]
+    fn mix_u8(h: &mut u64, b: u8) {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+
+    #[inline]
+    fn mix_f32(h: &mut u64, v: f32) {
+        let bits = if v == 0.0 { 0u32 } else { v.to_bits() };
+        for b in bits.to_le_bytes() {
+            mix_u8(h, b);
+        }
+    }
+
+    let mut h = FNV_OFFSET;
+    for op in instructions {
+        match *op {
+            VmOp::LoadConst { dst, val } => {
+                mix_u8(&mut h, 1);
+                mix_u8(&mut h, dst);
+                mix_f32(&mut h, val);
+            }
+            VmOp::Move { dst, src } => {
+                mix_u8(&mut h, 2);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, src);
+            }
+            VmOp::Add { dst, a, b } => {
+                mix_u8(&mut h, 3);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, a);
+                mix_u8(&mut h, b);
+            }
+            VmOp::Sub { dst, a, b } => {
+                mix_u8(&mut h, 4);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, a);
+                mix_u8(&mut h, b);
+            }
+            VmOp::Mul { dst, a, b } => {
+                mix_u8(&mut h, 5);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, a);
+                mix_u8(&mut h, b);
+            }
+            VmOp::Div { dst, a, b } => {
+                mix_u8(&mut h, 6);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, a);
+                mix_u8(&mut h, b);
+            }
+            VmOp::Min { dst, a, b } => {
+                mix_u8(&mut h, 7);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, a);
+                mix_u8(&mut h, b);
+            }
+            VmOp::Max { dst, a, b } => {
+                mix_u8(&mut h, 8);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, a);
+                mix_u8(&mut h, b);
+            }
+            VmOp::Clamp { dst, src, lo, hi } => {
+                mix_u8(&mut h, 9);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, src);
+                mix_f32(&mut h, lo);
+                mix_f32(&mut h, hi);
+            }
+            VmOp::Sqrt { dst, src } => {
+                mix_u8(&mut h, 10);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, src);
+            }
+            VmOp::Abs { dst, src } => {
+                mix_u8(&mut h, 11);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, src);
+            }
+            VmOp::SelectGt {
+                dst,
+                lhs,
+                rhs,
+                if_true,
+                if_false,
+            } => {
+                mix_u8(&mut h, 12);
+                mix_u8(&mut h, dst);
+                mix_u8(&mut h, lhs);
+                mix_u8(&mut h, rhs);
+                mix_u8(&mut h, if_true);
+                mix_u8(&mut h, if_false);
+            }
+            VmOp::RepeatBlock { span, count } => {
+                mix_u8(&mut h, 13);
+                mix_u8(&mut h, span);
+                mix_u8(&mut h, count);
+            }
+        }
+    }
+    h
+}
+
 /// Complete record of a single synthesized proposal and its 1-2 GB Canary Judge receipt.
 #[derive(Clone, Debug)]
 pub struct SynthesizedProposalBundle {
@@ -1389,6 +1499,8 @@ pub struct CollaborativePolicySynthesizer {
     observed_failures: Vec<FailedHypothesis>,
     tabu_archive: [Vec<[f32; 6]>; 4],
     visited_phenotypes: BTreeSet<(u8, u8, i32, i32, usize, i32)>,
+    incumbent_elites: [Option<CellEliteEntry>; 4],
+    emitted_instruction_hashes: BTreeSet<u64>,
 }
 
 impl CollaborativePolicySynthesizer {
@@ -1404,7 +1516,96 @@ impl CollaborativePolicySynthesizer {
             observed_failures: Vec::new(),
             tabu_archive: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             visited_phenotypes: BTreeSet::new(),
+            incumbent_elites: [None, None, None, None],
+            emitted_instruction_hashes: BTreeSet::new(),
         }
+    }
+
+    /// Registers the server's active incumbent `current_elite` from `GET /api/apk-forge/job`
+    /// so subsequent candidate proposals always advance `generation`, seed mutated exploration
+    /// around the incumbent's regime outputs, and never resubmit `current_elite.program` verbatim.
+    pub fn observe_incumbent_elite(&mut self, elite: &CellEliteEntry) {
+        let cell_idx = elite.cell as usize;
+        let inc_hash = hash_vm_instructions(&elite.program.instructions);
+        self.record_emitted_hash(inc_hash);
+
+        if self.curiosity_parents[cell_idx].is_empty() {
+            let inp = elite.telemetry;
+            let approx_rtt_coeff =
+                (elite.active_outputs.tick_ms / inp.rtt_ms.max(8.0)).clamp(0.08, 0.34);
+            let approx_bdp_scale = ((elite.active_outputs.lookahead_nodes as f32)
+                / (inp.upload_mbps.max(1.0) * elite.active_outputs.tick_ms.max(80.0)))
+            .clamp(0.012, 0.048);
+            let seeded_parent = SynthesizedAstGenome {
+                q_bits: (elite.active_outputs.quant_bits.max(4)) as f32,
+                error_beta: elite.active_outputs.error_beta.clamp(0.76, 0.975),
+                jitter_ratio_gate: 0.18,
+                calm_rtt_coeff: approx_rtt_coeff,
+                burst_rtt_coeff: (approx_rtt_coeff + 0.045).clamp(0.11, 0.40),
+                jit_coeff: 0.32,
+                bdp_node_scale: approx_bdp_scale,
+                rollback_threshold: elite.active_outputs.rollback_threshold.clamp(0.972, 0.985),
+                emit_aux_padding_ops: 0,
+                wan_crossover_branch: None,
+            };
+            self.insert_curiosity_parent(
+                cell_idx,
+                seeded_parent,
+                elite.effective_tokens_per_sec,
+            );
+        }
+
+        self.incumbent_elites[cell_idx] = Some(elite.clone());
+    }
+
+    fn record_emitted_hash(&mut self, h: u64) {
+        if self.emitted_instruction_hashes.len() >= 4096 {
+            if let Some(&first) = self.emitted_instruction_hashes.iter().next() {
+                self.emitted_instruction_hashes.remove(&first);
+            }
+        }
+        self.emitted_instruction_hashes.insert(h);
+    }
+
+    /// Deterministically perturbs a colliding genome (without disturbing `self.rng`) so every
+    /// tick produces a distinct `PolicyProgram` bytecode vector that never repeats a prior tick
+    /// or resubmits `current_elite.program` verbatim.
+    fn diversify_colliding_genome(
+        &self,
+        base: SynthesizedAstGenome,
+        gen: u32,
+        attempt: u32,
+    ) -> SynthesizedAstGenome {
+        let mut local_rng = DeterministicRng::new(
+            self.seed
+                ^ ((gen as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                ^ ((attempt as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+        );
+        let span_float = |r: &mut DeterministicRng, lo: f32, hi: f32, cur: f32, delta: f32| -> f32 {
+            let raw = cur + delta * (0.35 + 0.65 * r.next_f32()) * if (r.next_u32() & 1) == 0 { 1.0 } else { -1.0 };
+            if raw < lo || raw > hi {
+                lo + (hi - lo) * (0.15 + 0.70 * r.next_f32())
+            } else {
+                raw
+            }
+        };
+
+        let mut g = base;
+        g.error_beta = span_float(&mut local_rng, 0.80, 0.976, g.error_beta, 0.031);
+        g.jitter_ratio_gate = span_float(&mut local_rng, 0.085, 0.335, g.jitter_ratio_gate, 0.029);
+        g.calm_rtt_coeff = span_float(&mut local_rng, 0.072, 0.332, g.calm_rtt_coeff, 0.027);
+        g.burst_rtt_coeff = span_float(
+            &mut local_rng,
+            (g.calm_rtt_coeff + 0.014).min(0.38),
+            0.415,
+            g.burst_rtt_coeff,
+            0.033,
+        );
+        g.jit_coeff = span_float(&mut local_rng, 0.095, 0.695, g.jit_coeff, 0.045);
+        g.bdp_node_scale = span_float(&mut local_rng, 0.0145, 0.0565, g.bdp_node_scale, 0.0055);
+        g.rollback_threshold =
+            span_float(&mut local_rng, 0.9736, 0.9848, g.rollback_threshold, 0.0024);
+        g
     }
 
     fn select_curiosity_regime(&self, gen: u32) -> RegimeCell {
@@ -1764,12 +1965,40 @@ impl CollaborativePolicySynthesizer {
                 ));
             }
         }
-        let policy_id = format!(
-            "apk-qwen-g{gen:03}-{}-{:04x}",
+        let candidate_gen = match &self.incumbent_elites[cell_idx] {
+            Some(inc) => gen.max(inc.program.generation.saturating_add(1)),
+            None => gen,
+        };
+        let suffix = self.rng.next_u32() & 0xFFFF;
+        let mut policy_id = format!(
+            "apk-qwen-g{candidate_gen:03}-{}-{suffix:04x}",
             target_cell.as_str().to_lowercase(),
-            self.rng.next_u32() & 0xFFFF
         );
-        let program = genome.compile_to_vm_program(policy_id.clone(), gen);
+        let mut program = genome.compile_to_vm_program(policy_id.clone(), candidate_gen);
+        let mut instr_hash = hash_vm_instructions(&program.instructions);
+
+        // Enforce candidate uniqueness across ticks and against any observed incumbent `current_elite.program`.
+        for attempt in 0..12u32 {
+            let matches_incumbent = self.incumbent_elites[cell_idx]
+                .as_ref()
+                .map(|inc| {
+                    inc.program.instructions == program.instructions
+                        || inc.program.policy_id == program.policy_id
+                })
+                .unwrap_or(false);
+            if !matches_incumbent && !self.emitted_instruction_hashes.contains(&instr_hash) {
+                break;
+            }
+            genome = self.diversify_colliding_genome(genome, gen, attempt);
+            policy_id = format!(
+                "apk-qwen-g{candidate_gen:03}-{}-{:04x}",
+                target_cell.as_str().to_lowercase(),
+                (suffix ^ ((attempt + 1) * 0x1F3D)) & 0xFFFF
+            );
+            program = genome.compile_to_vm_program(policy_id.clone(), candidate_gen);
+            instr_hash = hash_vm_instructions(&program.instructions);
+        }
+        self.record_emitted_hash(instr_hash);
 
         let canonical_inputs = target_cell.canonical_inputs();
         let (preview_arr, declared_steps) = match program.evaluate(&canonical_inputs) {

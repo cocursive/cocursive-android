@@ -5,13 +5,14 @@ pub mod forge_client;
 #[cfg(test)]
 mod tests {
     use crate::evolutionary_dsl::{
-        evaluate_local_anchor_guard, AnchorRejectReason, CellEliteEntry,
+        evaluate_local_anchor_guard, hash_vm_instructions, AnchorRejectReason, CellEliteEntry,
         CollaborativePolicySynthesizer, FailedHypothesis, PolicyProgram, RegimeCell, VmOp,
         IMMUTABLE_ANCHOR_MIN_COSINE, RING_BENCHMARK_SEED,
     };
     use crate::forge_client::{
-        mask_worker_token, normalize_forge_base_url, parse_forge_endpoint, ForgeHttpClient,
-        NegotiatedForgeSchema, COMPUTE_TOKEN_SYMBOL, DEFAULT_FORGE_TIMEOUT_MS,
+        endpoint_allows_bearer_token, exchange_http11_over_stream, mask_worker_token,
+        normalize_forge_base_url, parse_forge_endpoint, ForgeHttpClient, NegotiatedForgeSchema,
+        COMPUTE_TOKEN_SYMBOL, DEFAULT_FORGE_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
     };
     use apk_mmap_coder::lan_ring::{CollaborativeLanRing, VirtualPhoneNode};
     use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
@@ -157,7 +158,7 @@ mod tests {
             "https://api.cocursive.com/mesh"
         );
 
-        // Bare private/localhost IPs and custom ports normalize to http://
+        // Bare private/localhost IPs and explicit local/test http:// preserve http://
         assert_eq!(
             ForgeHttpClient::new("127.0.0.1").base_url(),
             "http://127.0.0.1"
@@ -167,29 +168,62 @@ mod tests {
             "http://127.0.0.1:8080"
         );
         assert_eq!(
+            ForgeHttpClient::new("10.0.2.2:8080").base_url(),
+            "http://10.0.2.2:8080"
+        );
+        assert_eq!(
             ForgeHttpClient::new("192.168.1.100").base_url(),
             "http://192.168.1.100"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("http://192.168.1.100:8080/").base_url(),
+            "http://192.168.1.100:8080"
         );
         assert_eq!(
             ForgeHttpClient::new("10.0.0.42").base_url(),
             "http://10.0.0.42"
         );
         assert_eq!(
-            ForgeHttpClient::new("172.20.1.5").base_url(),
-            "http://172.20.1.5"
+            ForgeHttpClient::new("172.20.1.5:8080").base_url(),
+            "http://172.20.1.5:8080"
         );
         assert_eq!(
             ForgeHttpClient::new("localhost").base_url(),
             "http://localhost"
         );
         assert_eq!(
+            ForgeHttpClient::new("http://forge.test:8080").base_url(),
+            "http://forge.test:8080"
+        );
+
+        // Public hosts ALWAYS normalize to https:// even with custom ports or accidental http://!
+        assert_eq!(
+            ForgeHttpClient::new("cocursive.com:8443").base_url(),
+            "https://cocursive.com:8443"
+        );
+        assert_eq!(
             ForgeHttpClient::new("cocursive.com:8080").base_url(),
-            "http://cocursive.com:8080"
+            "https://cocursive.com:8080"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("api.cocursive.com:8443/v1/").base_url(),
+            "https://api.cocursive.com:8443/v1"
         );
         assert_eq!(
             ForgeHttpClient::new("http://cocursive.com").base_url(),
-            "http://cocursive.com"
+            "https://cocursive.com"
         );
+        assert_eq!(
+            ForgeHttpClient::new("http://cocursive.com:8443/").base_url(),
+            "https://cocursive.com:8443"
+        );
+
+        let ep_https_custom =
+            parse_forge_endpoint("https://cocursive.com:8443", "/api/apk-forge/job")
+                .expect("https:8443 ep");
+        assert!(ep_https_custom.is_https);
+        assert_eq!(ep_https_custom.port, 8443);
+        assert_eq!(ep_https_custom.host_header, "cocursive.com:8443");
 
         // Default ports (:443 on HTTPS, :80 on HTTP) omit :port from the Host header
         let ep_https =
@@ -500,6 +534,309 @@ mod tests {
                 outputs.quant_bits, 2,
                 "negative-constraint filter must mask out rejected 2-bit quantization"
             );
+        }
+
+        p1.shutdown();
+        p2.shutdown();
+        let _ = std::fs::remove_file(&vault_path);
+    }
+
+    #[test]
+    fn bearer_token_suppressed_on_non_loopback_cleartext_http_and_allowed_on_https_or_loopback() {
+        let secret = "ccw_live_secret_token_do_not_leak_over_lan";
+
+        // 1. HTTPS endpoints (default & custom port, public & private) allow Bearer auth.
+        for https_url in [
+            "https://cocursive.com",
+            "cocursive.com:8443",
+            "https://192.168.1.50:8443",
+        ] {
+            let client = ForgeHttpClient::new(https_url).with_worker_token(Some(secret.to_string()));
+            let ep = parse_forge_endpoint(client.base_url(), "/api/apk-forge/job").expect("ep");
+            assert!(ep.is_https);
+            assert!(endpoint_allows_bearer_token(&ep));
+            let req = client.build_http11_request(&ep, "GET", None, true);
+            assert!(
+                req.contains(&format!("Authorization: Bearer {secret}\r\n")),
+                "HTTPS endpoint {} must include Bearer header",
+                client.base_url()
+            );
+        }
+
+        // 2. Approved loopback cleartext HTTP endpoints (`127.0.0.1`, `localhost`, `10.0.2.2`, `[::1]`) allow Bearer auth.
+        for loopback_url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://10.0.2.2:8080",
+            "http://[::1]:8080",
+        ] {
+            let client =
+                ForgeHttpClient::new(loopback_url).with_worker_token(Some(secret.to_string()));
+            let ep = parse_forge_endpoint(client.base_url(), "/api/apk-forge/job").expect("ep");
+            assert!(!ep.is_https);
+            assert!(endpoint_allows_bearer_token(&ep));
+            let req = client.build_http11_request(&ep, "GET", None, true);
+            assert!(
+                req.contains(&format!("Authorization: Bearer {secret}\r\n")),
+                "Loopback endpoint {} must allow Bearer header for local dev/emulator",
+                client.base_url()
+            );
+        }
+
+        // 3. Non-loopback cleartext HTTP endpoints (RFC1918 LAN IPs, non-10.0.2.2 10.x, .local, .test)
+        //    MUST suppress `Authorization: Bearer` on Forge requests and refuse `fetch_worker_status`.
+        for lan_cleartext_url in [
+            "http://192.168.1.50:8080",
+            "192.168.0.12:8080",
+            "http://10.0.0.42:8080",
+            "http://10.0.2.3:8080",
+            "http://172.20.1.5:8080",
+            "http://phone-anchor.local:8080",
+            "http://forge.test:8080",
+        ] {
+            let client =
+                ForgeHttpClient::new(lan_cleartext_url).with_worker_token(Some(secret.to_string()));
+            let ep = parse_forge_endpoint(client.base_url(), "/api/apk-forge/job").expect("ep");
+            assert!(!ep.is_https);
+            assert!(!endpoint_allows_bearer_token(&ep));
+
+            let job_req = client.build_http11_request(&ep, "GET", None, true);
+            assert!(
+                !job_req.to_ascii_lowercase().contains("authorization:"),
+                "Cleartext non-loopback {} must suppress Authorization header",
+                client.base_url()
+            );
+            assert!(
+                !job_req.contains(secret),
+                "Cleartext non-loopback {} must never leak worker_token",
+                client.base_url()
+            );
+
+            let status_err = client
+                .fetch_worker_status()
+                .expect_err("fetch_worker_status must refuse cleartext non-loopback HTTP");
+            assert!(status_err.contains("refusing to transmit Authorization: Bearer"));
+        }
+
+        // Also guard raw manual `http://cocursive.com` ParsedForgeEndpoint even if normalize_forge_base_url was bypassed.
+        let raw_public_http_ep =
+            parse_forge_endpoint("http://cocursive.com:8080", "/api/apk-forge/submit")
+                .expect("raw public http ep");
+        assert!(!endpoint_allows_bearer_token(&raw_public_http_ep));
+        let dummy_client =
+            ForgeHttpClient::new("https://cocursive.com").with_worker_token(Some(secret.to_string()));
+        let raw_req =
+            dummy_client.build_http11_request(&raw_public_http_ep, "POST", Some("{}"), true);
+        assert!(!raw_req.contains(secret));
+        assert!(!raw_req.to_ascii_lowercase().contains("authorization:"));
+    }
+
+    struct MockHttpDuplex {
+        inbound: std::io::Cursor<Vec<u8>>,
+        outbound: Vec<u8>,
+    }
+
+    impl MockHttpDuplex {
+        fn new(response_wire: Vec<u8>) -> Self {
+            Self {
+                inbound: std::io::Cursor::new(response_wire),
+                outbound: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MockHttpDuplex {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inbound.read(buf)
+        }
+    }
+
+    impl Write for MockHttpDuplex {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.outbound.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn http_response_cap_aborts_oversized_content_length_streaming_and_chunked_payloads() {
+        assert_eq!(MAX_HTTP_RESPONSE_BYTES, 256 * 1024);
+
+        // 1. Valid compact response (< 256 KiB) succeeds for both Content-Length and chunked.
+        let ok_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nF\r\n{\"status\":\"ok\"}\r\n0\r\n\r\n".to_vec();
+        let mut s_ok = MockHttpDuplex::new(ok_chunked);
+        let (code, body) =
+            exchange_http11_over_stream(&mut s_ok, b"GET / HTTP/1.1\r\n\r\n").expect("valid chunked");
+        assert_eq!(code, 200);
+        assert_eq!(body, "{\"status\":\"ok\"}");
+
+        // 2. Oversized Content-Length (both 300 KiB and >4 GiB 32-bit usize overflow attempt) aborts immediately on headers!
+        for bad_clen in ["300000", "10737418240"] {
+            let hdr_only = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {bad_clen}\r\n\r\n{{\"tiny\":1}}"
+            )
+            .into_bytes();
+            let mut s_clen = MockHttpDuplex::new(hdr_only);
+            let err = exchange_http11_over_stream(&mut s_clen, b"GET / HTTP/1.1\r\n\r\n")
+                .expect_err("oversized Content-Length must abort early");
+            assert!(
+                err.contains("MAX_HTTP_RESPONSE_BYTES"),
+                "unexpected error for Content-Length {bad_clen}: {err}"
+            );
+        }
+
+        // 3. Unbounded connection-close stream (> 256 KiB without Content-Length) over real TCP socket aborts cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oversized mock server");
+        let addr = listener.local_addr().expect("addr");
+        let server_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+            let block = [b'A'; 8192];
+            // Attempt to stream 320 KiB; client will abort & close early right at 256 KiB.
+            for _ in 0..40 {
+                if sock.write_all(&block).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut client = ForgeHttpClient::new(format!("http://{addr}"));
+        let stream_err = client
+            .fetch_job()
+            .expect_err("unbounded >256 KiB TCP response must abort");
+        assert!(
+            stream_err.contains("MAX_HTTP_RESPONSE_BYTES"),
+            "unexpected streaming cap error: {stream_err}"
+        );
+        server_thread.join().expect("join oversized server");
+
+        // 4. Poisoned chunked transfer header advertising 0x50000 (320 KiB) in a tiny packet aborts before allocating.
+        let poisoned_chunk =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n50000\r\n{\"poison\":true}\r\n0\r\n\r\n"
+                .to_vec();
+        let mut s_chunk = MockHttpDuplex::new(poisoned_chunk);
+        let chunk_err = exchange_http11_over_stream(&mut s_chunk, b"GET / HTTP/1.1\r\n\r\n")
+            .expect_err("poisoned >256 KiB chunked size must abort");
+        assert!(chunk_err.contains("MAX_HTTP_RESPONSE_BYTES"));
+    }
+
+    #[test]
+    fn synthesizer_never_resubmits_incumbent_program_and_evolves_distinct_candidates_across_ticks() {
+        let tmp_dir = std::env::temp_dir().join("aethermesh_apk_test_distinct_anti_farm");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let vault_path = tmp_dir.join("qwen25_distinct_test.gguf");
+
+        let mut p1 = VirtualPhoneNode::spawn(
+            "p1-1gb-af",
+            1024,
+            240,
+            32,
+            "MT6737",
+            &vault_path,
+            16,
+            64,
+            QWEN25_VOCAB_SIZE,
+            RING_BENCHMARK_SEED,
+        )
+        .expect("p1");
+        let mut p2 = VirtualPhoneNode::spawn(
+            "p2-4gb-af",
+            4096,
+            2000,
+            64,
+            "Snapdragon 778G",
+            &vault_path,
+            16,
+            64,
+            QWEN25_VOCAB_SIZE,
+            RING_BENCHMARK_SEED,
+        )
+        .expect("p2");
+
+        let peers = vec![p1.beacon.clone(), p2.beacon.clone()];
+        let ring = CollaborativeLanRing::connect(
+            &peers,
+            &vault_path,
+            16,
+            64,
+            QWEN25_VOCAB_SIZE,
+            RING_BENCHMARK_SEED,
+        )
+        .expect("connect ring");
+
+        let mut synth = CollaborativePolicySynthesizer::new(RING_BENCHMARK_SEED);
+        let telem = RegimeCell::TranscontinentalMobile.canonical_inputs();
+
+        // Seed an incumbent elite produced by the exact same synthesizer seed & grammar (worst-case collision test!),
+        // with server generation = 42.
+        let mut clone_synth = CollaborativePolicySynthesizer::new(RING_BENCHMARK_SEED);
+        let seed_bundle = clone_synth
+            .propose_next_with_ring(&ring, Some(RegimeCell::TranscontinentalMobile))
+            .expect("seed bundle");
+        let seed_eval = seed_bundle.local_eval.expect("seed eval");
+        let mut incumbent = CellEliteEntry {
+            cell: RegimeCell::TranscontinentalMobile,
+            telemetry: telem,
+            program: PolicyProgram {
+                generation: 42,
+                ..seed_bundle.program
+            },
+            active_outputs: seed_eval.outputs,
+            anchor_cosine: seed_eval.anchor_cosine,
+            effective_tokens_per_sec: seed_eval.effective_tokens_per_sec,
+            vm_steps: seed_eval.vm_steps,
+            promotions_count: 3,
+            samples_ingested: 19,
+        };
+
+        let mut seen_hashes = std::collections::BTreeSet::new();
+        seen_hashes.insert(hash_vm_instructions(&incumbent.program.instructions));
+
+        for tick in 0..16u32 {
+            synth.observe_incumbent_elite(&incumbent);
+            let bundle = synth
+                .propose_next_with_ring(&ring, Some(RegimeCell::TranscontinentalMobile))
+                .expect("propose distinct candidate");
+            assert!(bundle.canary_verdict.passed);
+            assert_ne!(
+                bundle.program.instructions, incumbent.program.instructions,
+                "tick {tick} must never resubmit incumbent current_elite.program.instructions verbatim"
+            );
+            assert_ne!(bundle.program.policy_id, incumbent.program.policy_id);
+            assert!(
+                bundle.program.generation > incumbent.program.generation,
+                "candidate generation {} must advance past incumbent generation {}",
+                bundle.program.generation,
+                incumbent.program.generation
+            );
+
+            let h = hash_vm_instructions(&bundle.program.instructions);
+            assert!(
+                seen_hashes.insert(h),
+                "tick {tick} emitted duplicate PolicyProgram bytecode across ticks"
+            );
+
+            let ev = evaluate_local_anchor_guard(
+                &bundle.program,
+                RegimeCell::TranscontinentalMobile,
+                &telem,
+            )
+            .expect("distinct mutated candidate must remain 100% Anchor-valid");
+            assert!(ev.anchor_cosine >= IMMUTABLE_ANCHOR_MIN_COSINE);
+            assert!(ev.vm_steps <= 150);
+
+            // Simulate server promoting every 3rd candidate to stress dynamic incumbent rotation.
+            if tick % 3 == 1 {
+                incumbent.program = bundle.program;
+                incumbent.active_outputs = ev.outputs;
+                incumbent.effective_tokens_per_sec = ev.effective_tokens_per_sec;
+            }
         }
 
         p1.shutdown();

@@ -130,7 +130,7 @@ class MainActivity : Activity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "v0.4.0 • 1-8 GB RAM Qwen2.5-Coder Forge • Compute Tokens (${NativeBridge.TOKEN_SYMBOL}) • ${"%.2f".format(apkFileDecimalMb)} MB"
+            text = "v0.4.1 • 1-8 GB RAM Qwen2.5-Coder Forge • Compute Tokens (${NativeBridge.TOKEN_SYMBOL}) • ${"%.2f".format(apkFileDecimalMb)} MB"
             textSize = 10.8f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8A99AD"))

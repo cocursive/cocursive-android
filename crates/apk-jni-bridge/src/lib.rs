@@ -7,7 +7,7 @@ use apk_hardware_guard::HardwareNodeGuard;
 use apk_mmap_coder::lan_ring::{CollaborativeLanRing, VirtualPhoneNode};
 use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
 use apk_policy_synthesizer::evolutionary_dsl::{
-    CollaborativePolicySynthesizer, RING_BENCHMARK_SEED,
+    evaluate_local_anchor_guard, CollaborativePolicySynthesizer, RING_BENCHMARK_SEED,
 };
 use apk_policy_synthesizer::forge_client::{
     mask_worker_token, normalize_forge_base_url, ForgeHttpClient, COMPUTE_TOKEN_SYMBOL,
@@ -79,6 +79,25 @@ pub struct JniInitConfig {
 
 fn normalize_opt_token(tok: Option<String>) -> Option<String> {
     tok.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Mixes device `node_id` and session wall-clock entropy with `RING_BENCHMARK_SEED` so distinct
+/// phones and service restarts evolve non-overlapping candidate trajectories.
+fn derive_runtime_synthesizer_seed(node_id: &str) -> u64 {
+    let mut h = RING_BENCHMARK_SEED ^ 0xD1B5_4A32_D192_ED03;
+    for b in node_id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h ^= (dur.as_nanos() as u64).rotate_left(17);
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    if h == 0 {
+        RING_BENCHMARK_SEED
+    } else {
+        h
+    }
 }
 
 /// Safely reads a UTF-8 string from a JNI `jstring`, returning `None` on null pointers.
@@ -292,6 +311,8 @@ pub fn init_ring_node_json(config_json: &str) -> String {
         "target_pin_core_ids": thread_plan.target_pin_core_ids,
     });
 
+    let synth_seed = derive_runtime_synthesizer_seed(&cfg.node_id);
+
     if let Ok(mut slot) = state_lock().lock() {
         *slot = Some(NativeEngineState {
             guard,
@@ -304,7 +325,7 @@ pub fn init_ring_node_json(config_json: &str) -> String {
             device_earned_micro: 0,
             verified_batches: 0,
             last_reward_minted_micro: 0,
-            synthesizer: CollaborativePolicySynthesizer::new(RING_BENCHMARK_SEED),
+            synthesizer: CollaborativePolicySynthesizer::new(synth_seed),
             checkpoints_saved: 0,
             proposals_evaluated: 0,
             promotions_submitted: 0,
@@ -425,24 +446,37 @@ pub fn run_forge_optimization_step_json() -> String {
     let masked_tok = client.masked_worker_token();
     let is_linked = client.has_worker_token();
 
-    let (target_cell, incumbent_tps, forge_online, forge_error, has_pouc_challenge, job_id_opt) =
-        match client.fetch_job() {
-            Ok(job) => {
-                engine
-                    .synthesizer
-                    .ingest_failed_hypotheses(&job.recent_failed_hypotheses);
-                let has_challenge = job.job_id.is_some() || job.job_nonce.is_some();
-                (
-                    Some(job.weakest_cell),
-                    job.current_elite.effective_tokens_per_sec,
-                    true,
-                    None,
-                    has_challenge,
-                    job.job_id.clone(),
-                )
-            }
-            Err(err) => (None, 0.0, false, Some(err), false, None),
-        };
+    let (
+        target_cell,
+        incumbent_tps,
+        forge_online,
+        forge_error,
+        has_pouc_challenge,
+        job_id_opt,
+        incumbent_program_opt,
+        job_telemetry_opt,
+    ) = match client.fetch_job() {
+        Ok(job) => {
+            engine
+                .synthesizer
+                .observe_incumbent_elite(&job.current_elite);
+            engine
+                .synthesizer
+                .ingest_failed_hypotheses(&job.recent_failed_hypotheses);
+            let has_challenge = job.job_id.is_some() || job.job_nonce.is_some();
+            (
+                Some(job.weakest_cell),
+                job.current_elite.effective_tokens_per_sec,
+                true,
+                None,
+                has_challenge,
+                job.job_id.clone(),
+                Some(job.current_elite.program),
+                Some(job.telemetry),
+            )
+        }
+        Err(err) => (None, 0.0, false, Some(err), false, None, None, None),
+    };
 
     let _ = std::fs::create_dir_all(&engine.vault_dir);
     let vault_path = engine.vault_dir.join("qwen25_apk_jni_vault.gguf");
@@ -495,11 +529,31 @@ pub fn run_forge_optimization_step_json() -> String {
             let mut submit_err: Option<String> = None;
 
             if forge_online && bundle.canary_verdict.passed {
-                if let Some(ref ev) = bundle.local_eval {
+                let effective_eval = match job_telemetry_opt.as_ref() {
+                    Some(job_telem) => evaluate_local_anchor_guard(
+                        &bundle.program,
+                        bundle.target_cell,
+                        job_telem,
+                    )
+                    .ok()
+                    .or_else(|| bundle.local_eval.clone()),
+                    None => bundle.local_eval.clone(),
+                };
+                let distinct_from_incumbent = incumbent_program_opt
+                    .as_ref()
+                    .map(|inc| {
+                        inc.instructions != bundle.program.instructions
+                            && inc.policy_id != bundle.program.policy_id
+                    })
+                    .unwrap_or(true);
+
+                if let Some(ref ev) = effective_eval {
                     let beats_incumbent =
                         ev.effective_tokens_per_sec > incumbent_tps && incumbent_tps > 0.0;
-                    // Submit whenever beating incumbent OR completing an authenticated / PoUC challenge batch!
-                    if beats_incumbent || is_linked || has_pouc_challenge {
+                    // Submit distinct mutated candidate whenever beating incumbent OR completing an authenticated / PoUC challenge batch!
+                    if distinct_from_incumbent
+                        && (beats_incumbent || is_linked || has_pouc_challenge)
+                    {
                         match client.submit_winning_policy(bundle.target_cell, &bundle.program) {
                             Ok(sub) => {
                                 if sub.promoted {
