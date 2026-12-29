@@ -11,10 +11,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "apk-jni-bridge"
+version = "0.1.0"
+dependencies = [
+ "apk-hardware-guard",
+ "apk-mmap-coder",
+ "apk-policy-synthesizer",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "apk-mmap-coder"
 version = "0.1.0"
 dependencies = [
  "apk-hardware-guard",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "apk-policy-synthesizer"
+version = "0.1.0"
+dependencies = [
+ "apk-hardware-guard",
+ "apk-mmap-coder",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "apk-ring-cli"
+version = "0.1.0"
+dependencies = [
+ "apk-hardware-guard",
+ "apk-jni-bridge",
+ "apk-mmap-coder",
+ "apk-policy-synthesizer",
  "serde",
  "serde_json",
 ]

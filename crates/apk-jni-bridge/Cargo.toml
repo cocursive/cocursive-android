@@ -1,0 +1,17 @@
+# /crates/apk-jni-bridge/Cargo.toml
+[package]
+name = "apk-jni-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+apk-hardware-guard = { path = "../apk-hardware-guard" }
+apk-mmap-coder = { path = "../apk-mmap-coder" }
+apk-policy-synthesizer = { path = "../apk-policy-synthesizer" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,0 +1,13 @@
+# /crates/apk-policy-synthesizer/Cargo.toml
+[package]
+name = "apk-policy-synthesizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+apk-hardware-guard = { path = "../apk-hardware-guard" }
+apk-mmap-coder = { path = "../apk-mmap-coder" }
+serde = { workspace = true }
+serde_json = { workspace = true }

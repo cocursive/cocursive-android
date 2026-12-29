@@ -4,6 +4,9 @@ resolver = "2"
 members = [
     "crates/apk-hardware-guard",
     "crates/apk-mmap-coder",
+    "crates/apk-policy-synthesizer",
+    "crates/apk-jni-bridge",
+    "crates/apk-ring-cli",
 ]
 
 [workspace.package]

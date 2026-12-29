@@ -1,0 +1,1412 @@
+// /crates/apk-policy-synthesizer/src/evolutionary_dsl.rs
+use apk_mmap_coder::lan_ring::{CanarySandboxPayload, CanarySandboxVerdict, CollaborativeLanRing};
+use serde::{Deserialize, Serialize};
+
+/// Hard Policy VM instruction step fuel limit matching `aethermesh-chrono`.
+pub const MAX_VM_STEPS: usize = 150;
+/// Immutable 4-hop outlier reconstruction cosine floor matching `aethermesh-chrono`.
+pub const IMMUTABLE_ANCHOR_MIN_COSINE: f32 = 0.965;
+/// Register count in the deterministic Policy VM (`r0..r15`).
+pub const NUM_VM_REGISTERS: usize = 16;
+/// Canonical Phase 1 Anchor Guard PRNG seed (`0xAE74_2026`) for exact server evaluation parity.
+pub const ANCHOR_GUARD_SEED: u64 = 0xAE74_2026;
+/// Canonical Phase 2 Collaborative APK Ring benchmark seed (`0xA9C0_2026`).
+pub const RING_BENCHMARK_SEED: u64 = 0xA9C0_2026;
+
+pub const MIN_TICK_MS: f32 = 80.0;
+pub const MAX_TICK_MS: f32 = 450.0;
+pub const MIN_IN_FLIGHT: usize = 2;
+pub const MAX_IN_FLIGHT: usize = 6;
+pub const MIN_LOOKAHEAD_NODES: usize = 2;
+pub const MAX_LOOKAHEAD_NODES: usize = 28;
+pub const FWHT_BLOCK_SIZE: usize = 32;
+
+/// Pure-Rust SplitMix64 + Xoshiro256** deterministic PRNG bit-identical to `aethermesh-core`.
+#[derive(Clone, Debug)]
+pub struct DeterministicRng {
+    state: [u64; 4],
+}
+
+impl DeterministicRng {
+    pub fn new(seed: u64) -> Self {
+        let mut sm = seed;
+        let mut state = [0u64; 4];
+        for slot in &mut state {
+            *slot = Self::splitmix64(&mut sm);
+        }
+        Self { state }
+    }
+
+    #[inline]
+    fn splitmix64(x: &mut u64) -> u64 {
+        *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[inline]
+    pub fn next_u64(&mut self) -> u64 {
+        let result = (self.state[1].wrapping_mul(5))
+            .rotate_left(7)
+            .wrapping_mul(9);
+        let t = self.state[1] << 17;
+        self.state[2] ^= self.state[0];
+        self.state[3] ^= self.state[1];
+        self.state[1] ^= self.state[2];
+        self.state[0] ^= self.state[3];
+        self.state[2] ^= t;
+        self.state[3] = self.state[3].rotate_left(45);
+        result
+    }
+
+    #[inline]
+    pub fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    #[inline]
+    pub fn next_f32(&mut self) -> f32 {
+        let bits = (self.next_u64() >> 40) as u32;
+        (bits as f32) * (1.0 / 16_777_216.0)
+    }
+
+    #[inline]
+    pub fn next_signed_f32(&mut self) -> f32 {
+        self.next_f32() * 2.0 - 1.0
+    }
+
+    #[inline]
+    pub fn next_gaussian_f32(&mut self) -> f32 {
+        let mut acc = 0.0f32;
+        for _ in 0..12 {
+            acc += self.next_f32();
+        }
+        acc - 6.0
+    }
+
+    #[inline]
+    pub fn next_range_usize(&mut self, low: usize, high: usize) -> usize {
+        if high <= low {
+            return low;
+        }
+        let span = (high - low) as u64;
+        low + ((self.next_u64() % span) as usize)
+    }
+}
+
+/// 4-Regime MAP-Elites grid matching `aethermesh-chrono` wire representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RegimeCell {
+    #[serde(alias = "local_lan_fiber", alias = "LAN")]
+    LocalLanFiber,
+    #[serde(alias = "regional_cellular", alias = "REGIONAL")]
+    RegionalCellular,
+    #[serde(alias = "transcontinental_mobile", alias = "WAN_MOBILE")]
+    TranscontinentalMobile,
+    #[serde(alias = "constrained_upload", alias = "LOW_UPLOAD")]
+    ConstrainedUpload,
+}
+
+impl RegimeCell {
+    pub const ALL: [RegimeCell; 4] = [
+        RegimeCell::LocalLanFiber,
+        RegimeCell::RegionalCellular,
+        RegimeCell::TranscontinentalMobile,
+        RegimeCell::ConstrainedUpload,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RegimeCell::LocalLanFiber => "LocalLanFiber",
+            RegimeCell::RegionalCellular => "RegionalCellular",
+            RegimeCell::TranscontinentalMobile => "TranscontinentalMobile",
+            RegimeCell::ConstrainedUpload => "ConstrainedUpload",
+        }
+    }
+
+    pub fn canonical_inputs(self) -> PolicyInputs {
+        match self {
+            RegimeCell::LocalLanFiber => PolicyInputs {
+                rtt_ms: 8.0,
+                jitter_ms: 1.5,
+                upload_mbps: 250.0,
+                free_ram_mb: 2048.0,
+                ema_accept_rate: 0.78,
+            },
+            RegimeCell::RegionalCellular => PolicyInputs {
+                rtt_ms: 48.0,
+                jitter_ms: 16.0,
+                upload_mbps: 32.0,
+                free_ram_mb: 768.0,
+                ema_accept_rate: 0.75,
+            },
+            RegimeCell::TranscontinentalMobile => PolicyInputs {
+                rtt_ms: 550.0,
+                jitter_ms: 95.0,
+                upload_mbps: 18.0,
+                free_ram_mb: 512.0,
+                ema_accept_rate: 0.72,
+            },
+            RegimeCell::ConstrainedUpload => PolicyInputs {
+                rtt_ms: 210.0,
+                jitter_ms: 45.0,
+                upload_mbps: 8.5,
+                free_ram_mb: 256.0,
+                ema_accept_rate: 0.70,
+            },
+        }
+    }
+}
+
+/// Telemetry registers `r0..r4` fed into the 150-step Policy VM.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyInputs {
+    pub rtt_ms: f32,
+    pub jitter_ms: f32,
+    pub upload_mbps: f32,
+    pub free_ram_mb: f32,
+    pub ema_accept_rate: f32,
+}
+
+/// Control outputs decoded from registers `r10..r14`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyOutputs {
+    pub quant_bits: u8,
+    pub error_beta: f32,
+    pub tick_ms: f32,
+    pub lookahead_nodes: usize,
+    pub rollback_threshold: f32,
+}
+
+/// Deterministic Policy VM bytecode instruction set wire-identical to `aethermesh-chrono`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum VmOp {
+    LoadConst { dst: u8, val: f32 },
+    Move { dst: u8, src: u8 },
+    Add { dst: u8, a: u8, b: u8 },
+    Sub { dst: u8, a: u8, b: u8 },
+    Mul { dst: u8, a: u8, b: u8 },
+    Div { dst: u8, a: u8, b: u8 },
+    Min { dst: u8, a: u8, b: u8 },
+    Max { dst: u8, a: u8, b: u8 },
+    Clamp { dst: u8, src: u8, lo: f32, hi: f32 },
+    Sqrt { dst: u8, src: u8 },
+    Abs { dst: u8, src: u8 },
+    SelectGt {
+        dst: u8,
+        lhs: u8,
+        rhs: u8,
+        if_true: u8,
+        if_false: u8,
+    },
+    RepeatBlock { span: u8, count: u8 },
+}
+
+/// Candidate or active elite bytecode policy program.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PolicyProgram {
+    pub policy_id: String,
+    pub generation: u32,
+    pub author: String,
+    pub instructions: Vec<VmOp>,
+}
+
+/// Structured rejection reasons emitted by the Immutable Anchor Guard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AnchorRejectReason {
+    EmptyProgram,
+    InvalidRegister { reg: u8 },
+    FuelExhausted { executed_steps: usize, limit: usize },
+    NonFiniteOutput { step: usize },
+    CosineBelowAnchor { measured: f32, minimum: f32 },
+    DidNotBeatElite {
+        candidate_tps: f32,
+        current_elite_tps: f32,
+    },
+}
+
+/// Metrics produced by evaluating a candidate policy against the 4-hop Anchor Guard.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CandidateEvaluation {
+    pub cell: RegimeCell,
+    pub outputs: PolicyOutputs,
+    pub vm_steps: usize,
+    pub anchor_cosine: f32,
+    pub effective_tokens_per_sec: f32,
+}
+
+/// Logged record of a rejected policy mutation from `aethermesh-server`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FailedHypothesis {
+    pub policy_id: String,
+    #[serde(alias = "regime", alias = "weakest_regime")]
+    pub target_cell: RegimeCell,
+    pub reason: AnchorRejectReason,
+    pub measured_cosine: Option<f32>,
+    pub measured_tps: Option<f32>,
+    #[serde(default)]
+    pub vm_steps: usize,
+}
+
+/// Validated elite entry stored inside one of the 4 MAP-Elites archive cells.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellEliteEntry {
+    #[serde(alias = "regime")]
+    pub cell: RegimeCell,
+    pub telemetry: PolicyInputs,
+    pub program: PolicyProgram,
+    pub active_outputs: PolicyOutputs,
+    pub anchor_cosine: f32,
+    pub effective_tokens_per_sec: f32,
+    pub vm_steps: usize,
+    #[serde(default)]
+    pub promotions_count: u32,
+    #[serde(default)]
+    pub samples_ingested: u64,
+}
+
+#[inline]
+fn check_reg(r: u8) -> Result<(), AnchorRejectReason> {
+    if (r as usize) < NUM_VM_REGISTERS {
+        Ok(())
+    } else {
+        Err(AnchorRejectReason::InvalidRegister { reg: r })
+    }
+}
+
+#[inline]
+fn check_reg3(a: u8, b: u8, c: u8) -> Result<(), AnchorRejectReason> {
+    check_reg(a)?;
+    check_reg(b)?;
+    check_reg(c)
+}
+
+#[inline]
+fn snap_quant_bits(val: f32) -> u8 {
+    if val < 3.0 {
+        2
+    } else if val < 5.0 {
+        4
+    } else if val < 7.0 {
+        6
+    } else {
+        8
+    }
+}
+
+impl PolicyProgram {
+    /// Conservative Generation-0 (`G0`) baseline policy identical to `aethermesh-chrono`.
+    pub fn baseline_g0() -> Self {
+        Self {
+            policy_id: "chrono-g0-baseline".to_string(),
+            generation: 0,
+            author: "seed-g0".to_string(),
+            instructions: vec![
+                VmOp::LoadConst { dst: 10, val: 6.0 },
+                VmOp::LoadConst { dst: 11, val: 0.60 },
+                VmOp::LoadConst { dst: 5, val: 0.45 },
+                VmOp::Mul { dst: 6, a: 0, b: 5 },
+                VmOp::LoadConst { dst: 5, val: 0.50 },
+                VmOp::Mul { dst: 7, a: 1, b: 5 },
+                VmOp::Add { dst: 8, a: 6, b: 7 },
+                VmOp::Clamp {
+                    dst: 12,
+                    src: 8,
+                    lo: 95.0,
+                    hi: 340.0,
+                },
+                VmOp::LoadConst { dst: 13, val: 4.0 },
+                VmOp::LoadConst {
+                    dst: 14,
+                    val: 0.985,
+                },
+            ],
+        }
+    }
+
+    /// Executes the Policy VM under the strict `150`-instruction step fuel cap.
+    pub fn evaluate(
+        &self,
+        inputs: &PolicyInputs,
+    ) -> Result<(PolicyOutputs, usize), AnchorRejectReason> {
+        if self.instructions.is_empty() {
+            return Err(AnchorRejectReason::EmptyProgram);
+        }
+        for val in [
+            inputs.rtt_ms,
+            inputs.jitter_ms,
+            inputs.upload_mbps,
+            inputs.free_ram_mb,
+            inputs.ema_accept_rate,
+        ] {
+            if !val.is_finite() {
+                return Err(AnchorRejectReason::NonFiniteOutput { step: 0 });
+            }
+        }
+
+        let mut regs = [0.0f32; NUM_VM_REGISTERS];
+        regs[0] = inputs.rtt_ms;
+        regs[1] = inputs.jitter_ms;
+        regs[2] = inputs.upload_mbps;
+        regs[3] = inputs.free_ram_mb;
+        regs[4] = inputs.ema_accept_rate;
+
+        let mut steps = 0usize;
+        let len = self.instructions.len();
+        let mut pc = 0usize;
+        let mut loop_stack: Vec<(usize, usize, u8)> = Vec::new();
+
+        while pc < len {
+            steps += 1;
+            if steps > MAX_VM_STEPS {
+                return Err(AnchorRejectReason::FuelExhausted {
+                    executed_steps: steps,
+                    limit: MAX_VM_STEPS,
+                });
+            }
+
+            match self.instructions[pc] {
+                VmOp::LoadConst { dst, val } => {
+                    check_reg(dst)?;
+                    if !val.is_finite() {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = val;
+                }
+                VmOp::Move { dst, src } => {
+                    check_reg(dst)?;
+                    check_reg(src)?;
+                    regs[dst as usize] = regs[src as usize];
+                }
+                VmOp::Add { dst, a, b } => {
+                    check_reg3(dst, a, b)?;
+                    let v = regs[a as usize] + regs[b as usize];
+                    if !v.is_finite() {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = v;
+                }
+                VmOp::Sub { dst, a, b } => {
+                    check_reg3(dst, a, b)?;
+                    let v = regs[a as usize] - regs[b as usize];
+                    if !v.is_finite() {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = v;
+                }
+                VmOp::Mul { dst, a, b } => {
+                    check_reg3(dst, a, b)?;
+                    let v = regs[a as usize] * regs[b as usize];
+                    if !v.is_finite() {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = v;
+                }
+                VmOp::Div { dst, a, b } => {
+                    check_reg3(dst, a, b)?;
+                    let v = regs[a as usize] / regs[b as usize];
+                    if !v.is_finite() {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = v;
+                }
+                VmOp::Min { dst, a, b } => {
+                    check_reg3(dst, a, b)?;
+                    let lhs = regs[a as usize];
+                    let rhs = regs[b as usize];
+                    regs[dst as usize] = if lhs < rhs { lhs } else { rhs };
+                }
+                VmOp::Max { dst, a, b } => {
+                    check_reg3(dst, a, b)?;
+                    let lhs = regs[a as usize];
+                    let rhs = regs[b as usize];
+                    regs[dst as usize] = if lhs > rhs { lhs } else { rhs };
+                }
+                VmOp::Clamp { dst, src, lo, hi } => {
+                    check_reg(dst)?;
+                    check_reg(src)?;
+                    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = regs[src as usize].clamp(lo, hi);
+                }
+                VmOp::Sqrt { dst, src } => {
+                    check_reg(dst)?;
+                    check_reg(src)?;
+                    let v = regs[src as usize].sqrt();
+                    if !v.is_finite() {
+                        return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+                    }
+                    regs[dst as usize] = v;
+                }
+                VmOp::Abs { dst, src } => {
+                    check_reg(dst)?;
+                    check_reg(src)?;
+                    regs[dst as usize] = regs[src as usize].abs();
+                }
+                VmOp::SelectGt {
+                    dst,
+                    lhs,
+                    rhs,
+                    if_true,
+                    if_false,
+                } => {
+                    check_reg3(dst, lhs, rhs)?;
+                    check_reg(if_true)?;
+                    check_reg(if_false)?;
+                    regs[dst as usize] = if regs[lhs as usize] > regs[rhs as usize] {
+                        regs[if_true as usize]
+                    } else {
+                        regs[if_false as usize]
+                    };
+                }
+                VmOp::RepeatBlock { span, count } => {
+                    if span > 0 && count > 0 {
+                        let start = pc + 1;
+                        let end = (start + (span as usize)).min(len);
+                        if start < end {
+                            loop_stack.push((start, end, count));
+                        }
+                    }
+                }
+            }
+
+            pc += 1;
+            while let Some(&(start, end, rem)) = loop_stack.last() {
+                if pc == end {
+                    loop_stack.pop();
+                    if rem > 1 {
+                        loop_stack.push((start, end, rem - 1));
+                        pc = start;
+                        break;
+                    } else if rem == 1 {
+                        pc = start;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        for r in 10..=14 {
+            if !regs[r].is_finite() {
+                return Err(AnchorRejectReason::NonFiniteOutput { step: steps });
+            }
+        }
+
+        let quant_bits = snap_quant_bits(regs[10]);
+        let error_beta = regs[11].clamp(0.0, 0.98);
+        let tick_ms = regs[12].clamp(MIN_TICK_MS, MAX_TICK_MS);
+        let lookahead_nodes = (regs[13].round() as isize)
+            .clamp(MIN_LOOKAHEAD_NODES as isize, MAX_LOOKAHEAD_NODES as isize)
+            as usize;
+        let rollback_threshold = regs[14].clamp(0.90, 0.999);
+
+        Ok((
+            PolicyOutputs {
+                quant_bits,
+                error_beta,
+                tick_ms,
+                lookahead_nodes,
+                rollback_threshold,
+            },
+            steps,
+        ))
+    }
+}
+
+// ============================================================================
+// Exact Local Anchor Verifier (Bit-Identical to `aethermesh-chrono`)
+// ============================================================================
+
+fn fwht_inplace(buf: &mut [f32]) {
+    let n = buf.len();
+    if n <= 1 {
+        return;
+    }
+    let mut half = 1usize;
+    while half < n {
+        let step = half << 1;
+        let mut base = 0usize;
+        while base < n {
+            for offset in 0..half {
+                let u = buf[base + offset];
+                let v = buf[base + offset + half];
+                buf[base + offset] = u + v;
+                buf[base + offset + half] = u - v;
+            }
+            base += step;
+        }
+        half = step;
+    }
+    let norm = 1.0 / (n as f32).sqrt();
+    for val in buf.iter_mut() {
+        *val *= norm;
+    }
+}
+
+fn dyadic_fwht_inplace(buf: &mut [f32]) {
+    let total = buf.len();
+    let mut offset = 0usize;
+    while offset < total {
+        let rem = total - offset;
+        let seg = 1usize << (usize::BITS - 1 - rem.leading_zeros());
+        fwht_inplace(&mut buf[offset..offset + seg]);
+        offset += seg;
+    }
+}
+
+#[inline]
+fn f32_to_f16_bits_round(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant != 0 { 0 } else { sign | 0x7BFF };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7BFF;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let half_round = 1u32 << (shift - 1);
+        let sub_mant = ((full_mant + half_round) >> shift) as u16;
+        return sign | sub_mant.min(0x03FF);
+    }
+    let round_bias = 0x0000_0FFF + ((mant >> 13) & 1);
+    let rounded = mant + round_bias;
+    if rounded >= 0x0080_0000 {
+        let next_exp = half_exp + 1;
+        if next_exp >= 31 {
+            return sign | 0x7BFF;
+        }
+        return sign | ((next_exp as u16) << 10);
+    }
+    sign | ((half_exp as u16) << 10) | ((rounded >> 13) as u16)
+}
+
+#[inline]
+fn f16_bits_to_f32_exact(half: u16) -> f32 {
+    let sign = ((half & 0x8000) as u32) << 16;
+    let exp = ((half >> 10) & 0x1F) as u32;
+    let mant = (half & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = -14i32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f32_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f32_exp | (m << 13));
+    }
+    if exp == 31 {
+        let capped_exp = (15 + 127) as u32;
+        return f32::from_bits(sign | (capped_exp << 23) | (0x03FFu32 << 13));
+    }
+    let f32_exp = (exp + 127 - 15) << 23;
+    f32::from_bits(sign | f32_exp | (mant << 13))
+}
+
+fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    let mut norm_a = 0.0f64;
+    let mut norm_b = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        norm_a += xf * xf;
+        norm_b += yf * yf;
+    }
+    if norm_a <= 1e-24 || norm_b <= 1e-24 {
+        return 0.0;
+    }
+    let denom = (norm_a.sqrt() * norm_b.sqrt()).max(1e-24);
+    ((dot / denom) as f32).clamp(-1.0, 1.0)
+}
+
+fn generate_outlier_residual(
+    rng: &mut DeterministicRng,
+    dim: usize,
+    outlier_fraction: f32,
+    outlier_scale: f32,
+) -> Vec<f32> {
+    let mut vec = Vec::with_capacity(dim);
+    for _ in 0..dim {
+        vec.push(rng.next_gaussian_f32());
+    }
+    if dim > 0 && outlier_fraction > 0.0 {
+        let outlier_count = ((dim as f32) * outlier_fraction).round().max(1.0) as usize;
+        let stride = (dim / outlier_count.max(1)).max(1);
+        let offset = rng.next_range_usize(0, stride);
+        for k in 0..outlier_count.min(dim) {
+            let idx = (offset + k * stride) % dim;
+            let sign = if (rng.next_u32() & 1) == 0 { 1.0 } else { -1.0 };
+            vec[idx] = sign * outlier_scale * (0.9 + 0.2 * rng.next_f32());
+        }
+    }
+    vec
+}
+
+fn encode_decode_fwht_residual(
+    delta_h: &[f32],
+    error_buf: &mut [f32],
+    beta: f32,
+    quant_bits: u8,
+) -> Vec<f32> {
+    let orig_dim = delta_h.len();
+    let padded_dim = ((orig_dim + FWHT_BLOCK_SIZE - 1) / FWHT_BLOCK_SIZE) * FWHT_BLOCK_SIZE;
+    let num_blocks = padded_dim / FWHT_BLOCK_SIZE;
+    let levels_f = (((1u16 << quant_bits) - 1) as u8) as f32;
+
+    let mut u_orig = Vec::with_capacity(orig_dim);
+    let mut work = vec![0.0f32; padded_dim];
+    for i in 0..orig_dim {
+        let u_val = delta_h[i] + beta * error_buf[i];
+        u_orig.push(u_val);
+        work[i] = u_val;
+    }
+
+    dyadic_fwht_inplace(&mut work);
+
+    for blk in 0..num_blocks {
+        let slice = &mut work[blk * FWHT_BLOCK_SIZE..(blk + 1) * FWHT_BLOCK_SIZE];
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        for &x in slice.iter() {
+            if x < mn {
+                mn = x;
+            }
+            if x > mx {
+                mx = x;
+            }
+        }
+        let mn = f16_bits_to_f32_exact(f32_to_f16_bits_round(mn));
+        let range = (mx - mn).max(0.0);
+        let raw_scale = if range > 1e-7 { range / levels_f } else { 0.0 };
+        let scale = f16_bits_to_f32_exact(f32_to_f16_bits_round(raw_scale));
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+
+        for slot in slice.iter_mut() {
+            let q = if scale > 0.0 {
+                ((*slot - mn) * inv_scale).round().clamp(0.0, levels_f) as u8
+            } else {
+                0u8
+            };
+            *slot = mn + (q as f32) * scale;
+        }
+    }
+
+    dyadic_fwht_inplace(&mut work);
+    let u_hat = work[..orig_dim].to_vec();
+    for i in 0..orig_dim {
+        error_buf[i] = u_orig[i] - u_hat[i];
+    }
+    u_hat
+}
+
+fn estimate_packet_wire_bytes(orig_dim: usize, quant_bits: u8) -> usize {
+    let padded = ((orig_dim + FWHT_BLOCK_SIZE - 1) / FWHT_BLOCK_SIZE) * FWHT_BLOCK_SIZE;
+    let num_blocks = padded / FWHT_BLOCK_SIZE;
+    let packed_per_block = (FWHT_BLOCK_SIZE * (quant_bits as usize)) / 8;
+    8 + num_blocks * (4 + packed_per_block)
+}
+
+fn expected_sequoia_tree_tokens(
+    desired_lookahead: usize,
+    bytes_per_node: usize,
+    upload_budget_bytes: usize,
+    base_accept_rate: f32,
+    fidelity_cosine: f32,
+) -> (usize, usize, f32) {
+    const SUPERFRAME_HEADER_BYTES: usize = 16;
+    const NODE_HEADER_BYTES: usize = 12;
+
+    let target = desired_lookahead.clamp(MIN_LOOKAHEAD_NODES, MAX_LOOKAHEAD_NODES);
+    let node_cost = bytes_per_node.max(16) + NODE_HEADER_BYTES;
+    let usable = upload_budget_bytes.saturating_sub(SUPERFRAME_HEADER_BYTES);
+    let fit_count = (usable / node_cost).clamp(MIN_LOOKAHEAD_NODES, target);
+
+    let alpha = base_accept_rate.clamp(0.05, 0.99);
+    let rank_priors = [alpha, (1.0 - alpha) * 0.62, (1.0 - alpha) * 0.23];
+    let mut nodes: Vec<(Option<u8>, f32)> = Vec::with_capacity(fit_count);
+    let mut node_reach: Vec<f32> = Vec::with_capacity(fit_count);
+    let mut frontier: Vec<(Option<u8>, u8)> = vec![(None, 0)];
+    let mut slot_unclaimed: Vec<f32> = vec![1.0];
+
+    while nodes.len() < fit_count && !frontier.is_empty() {
+        let mut best_f_idx = 0usize;
+        let mut best_marginal = -1.0f32;
+        for (f_idx, &(parent_opt, rank)) in frontier.iter().enumerate() {
+            let p_parent = match parent_opt {
+                None => 1.0,
+                Some(p) => node_reach[p as usize],
+            };
+            let slot = match parent_opt {
+                None => 0usize,
+                Some(p) => (p as usize) + 1,
+            };
+            let marginal = p_parent * slot_unclaimed[slot] * rank_priors[rank as usize];
+            if marginal > best_marginal {
+                best_marginal = marginal;
+                best_f_idx = f_idx;
+            }
+        }
+
+        let (parent_index, branch_rank) = frontier.remove(best_f_idx);
+        let slot = match parent_index {
+            None => 0usize,
+            Some(p) => (p as usize) + 1,
+        };
+        let p_parent = match parent_index {
+            None => 1.0,
+            Some(p) => node_reach[p as usize],
+        };
+        let branch_prob = rank_priors[branch_rank as usize];
+        let reach = p_parent * slot_unclaimed[slot] * branch_prob;
+        slot_unclaimed[slot] *= (1.0 - branch_prob).clamp(0.0, 1.0);
+
+        let idx = nodes.len();
+        nodes.push((parent_index, branch_prob));
+        node_reach.push(reach);
+        slot_unclaimed.push(1.0);
+
+        frontier.push((Some(idx as u8), 0));
+        if (branch_rank as usize) + 1 < rank_priors.len() {
+            frontier.push((parent_index, branch_rank + 1));
+        }
+    }
+
+    let total_wire_bytes = SUPERFRAME_HEADER_BYTES + fit_count * node_cost;
+    let quality = (1.0 - 3.8 * (1.0 - fidelity_cosine).max(0.0)).clamp(0.0, 1.0);
+    let mut reach_prob = vec![0.0f32; nodes.len()];
+    let mut eval_unclaimed = vec![1.0f32; nodes.len() + 1];
+    let mut expected_extra = 0.0f32;
+
+    for (i, &(parent_opt, prior)) in nodes.iter().enumerate() {
+        let p_node = (prior * quality).clamp(0.0, 0.98);
+        let slot = match parent_opt {
+            None => 0usize,
+            Some(p) => (p as usize) + 1,
+        };
+        let p_parent = match parent_opt {
+            None => 1.0,
+            Some(p) => reach_prob[p as usize],
+        };
+        let p_reach = p_parent * eval_unclaimed[slot] * p_node;
+        eval_unclaimed[slot] *= 1.0 - p_node;
+        reach_prob[i] = p_reach;
+        expected_extra += p_reach;
+    }
+
+    (nodes.len(), total_wire_bytes, 1.0 + expected_extra)
+}
+
+/// Evaluates `program` against the deterministic 4-hop `0.965` Immutable Anchor Guard and
+/// 32-tick cellular jitter + GGPO rollback simulation (exact numerical parity with `aethermesh-chrono`).
+pub fn evaluate_local_anchor_guard(
+    program: &PolicyProgram,
+    cell: RegimeCell,
+    telemetry: &PolicyInputs,
+) -> Result<CandidateEvaluation, (AnchorRejectReason, usize, Option<f32>)> {
+    let (outputs, vm_steps) = match program.evaluate(telemetry) {
+        Ok(res) => res,
+        Err(reason) => {
+            let steps = match reason {
+                AnchorRejectReason::FuelExhausted { executed_steps, .. } => executed_steps,
+                _ => 0,
+            };
+            return Err((reason, steps, None));
+        }
+    };
+
+    let bits = match outputs.quant_bits {
+        2 | 4 | 6 | 8 => outputs.quant_bits,
+        _ => 4,
+    };
+    let dim = 256usize;
+    let hops = 4usize;
+    let seq_steps = 8usize;
+    let mut rng = DeterministicRng::new(ANCHOR_GUARD_SEED ^ (cell as u64).wrapping_mul(0x9E37));
+
+    let mut error_bufs = vec![vec![0.0f32; dim]; hops];
+    let anchors: Vec<Vec<f32>> = (0..hops)
+        .map(|_| generate_outlier_residual(&mut rng, dim, 0.01, 25.0))
+        .collect();
+
+    let mut cos_sum = 0.0f32;
+    for _ in 0..seq_steps {
+        let mut h_true = generate_outlier_residual(&mut rng, dim, 0.0, 1.0);
+        let mut h_hat = h_true.clone();
+        for hop in 0..hops {
+            let drift = generate_outlier_residual(&mut rng, dim, 0.01, 25.0);
+            let mut delta = vec![0.0f32; dim];
+            for i in 0..dim {
+                delta[i] = 0.62 * anchors[hop][i] + 0.38 * drift[i];
+                h_true[i] += delta[i];
+            }
+            let dec = encode_decode_fwht_residual(
+                &delta,
+                &mut error_bufs[hop],
+                outputs.error_beta.clamp(0.0, 0.98),
+                bits,
+            );
+            for i in 0..dim {
+                h_hat[i] += dec[i];
+            }
+        }
+        cos_sum += cosine_similarity(&h_true, &h_hat);
+    }
+    let anchor_cosine = cos_sum / (seq_steps as f32);
+
+    if !anchor_cosine.is_finite() {
+        return Err((
+            AnchorRejectReason::NonFiniteOutput { step: vm_steps },
+            vm_steps,
+            None,
+        ));
+    }
+    if anchor_cosine < IMMUTABLE_ANCHOR_MIN_COSINE {
+        return Err((
+            AnchorRejectReason::CosineBelowAnchor {
+                measured: anchor_cosine,
+                minimum: IMMUTABLE_ANCHOR_MIN_COSINE,
+            },
+            vm_steps,
+            Some(anchor_cosine),
+        ));
+    }
+
+    let global_tick_interval_ms = outputs.tick_ms.clamp(MIN_TICK_MS, MAX_TICK_MS);
+    let target_cover_ms =
+        (telemetry.rtt_ms.max(1.0) + telemetry.jitter_ms.max(0.0)).max(global_tick_interval_ms);
+    let in_flight_superframes = ((target_cover_ms / global_tick_interval_ms).ceil() as usize)
+        .clamp(MIN_IN_FLIGHT, MAX_IN_FLIGHT);
+    let deadline_window_ms = global_tick_interval_ms * (in_flight_superframes as f32);
+    let bytes_per_sec = telemetry.upload_mbps.max(0.25) * 125_000.0 * 0.90;
+    let upload_budget_bytes_per_tick =
+        ((bytes_per_sec * (global_tick_interval_ms / 1000.0)) as usize).max(256);
+
+    let model_dim = 1536usize;
+    let bytes_per_node = 3 * estimate_packet_wire_bytes(model_dim, bits);
+    let (packed_node_count, total_wire_bytes, expected_toks_per_frame) =
+        expected_sequoia_tree_tokens(
+            outputs.lookahead_nodes,
+            bytes_per_node,
+            upload_budget_bytes_per_tick,
+            telemetry.ema_accept_rate,
+            anchor_cosine,
+        );
+
+    let wire_tx_ms =
+        ((total_wire_bytes as f32) * 8.0) / (telemetry.upload_mbps.max(0.25) * 1_000.0);
+    let stage_compute_ms = 36.0 * (1.0 + 0.045 * (packed_node_count as f32));
+    let intra_cluster_rtt_ms = telemetry.rtt_ms.min(116.0);
+
+    let mut sim_ticks_ms = 0.0f32;
+    let mut sim_tokens = 0.0f32;
+
+    for _ in 0..32 {
+        let jitter_draw = rng.next_gaussian_f32().abs() * telemetry.jitter_ms;
+        let roundtrip_arrival_ms =
+            telemetry.rtt_ms + intra_cluster_rtt_ms + jitter_draw + wire_tx_ms + stage_compute_ms;
+        let tick_step_ms = global_tick_interval_ms.max(wire_tx_ms).max(stage_compute_ms);
+
+        if roundtrip_arrival_ms <= deadline_window_ms {
+            sim_ticks_ms += tick_step_ms;
+            sim_tokens += expected_toks_per_frame;
+        } else {
+            let over_ratio =
+                (roundtrip_arrival_ms - deadline_window_ms) / telemetry.rtt_ms.max(20.0);
+            let pred_cos = (anchor_cosine - 0.012 * (1.0 + over_ratio)
+                + 0.004 * rng.next_signed_f32())
+            .clamp(0.0, 1.0);
+            if pred_cos >= outputs.rollback_threshold {
+                let lax_penalty = (0.975 - outputs.rollback_threshold).max(0.0) * 3.2;
+                let quality_factor = (1.0 - lax_penalty).clamp(0.35, 1.0);
+                sim_ticks_ms += tick_step_ms;
+                sim_tokens += expected_toks_per_frame * quality_factor;
+            } else {
+                sim_ticks_ms += tick_step_ms + 0.55 * telemetry.rtt_ms + wire_tx_ms;
+                sim_tokens += 1.0;
+            }
+        }
+    }
+
+    let effective_tokens_per_sec = (sim_tokens * 1000.0) / sim_ticks_ms.max(1.0);
+
+    Ok(CandidateEvaluation {
+        cell,
+        outputs,
+        vm_steps,
+        anchor_cosine,
+        effective_tokens_per_sec,
+    })
+}
+
+// ============================================================================
+// Negative-Constraint Prompt / Failure Filter & Grammar-Constrained Synthesizer
+// ============================================================================
+
+/// Negative-constraint filter built from `failed_hypotheses` so `Qwen2.5-Coder` avoids
+/// re-proposing rejected quantization bit-widths or previously rejected policy IDs/regions.
+#[derive(Clone, Debug, Default)]
+pub struct NegativeConstraintFilter {
+    pub forbid_2bit_quant: bool,
+    pub rejected_policy_ids: Vec<String>,
+    pub low_tps_outputs: Vec<(RegimeCell, PolicyOutputs)>,
+    pub prompt_summary: String,
+}
+
+impl NegativeConstraintFilter {
+    pub fn from_failed_hypotheses(failures: &[FailedHypothesis]) -> Self {
+        let mut forbid_2bit_quant = false;
+        let mut rejected_policy_ids = Vec::with_capacity(failures.len());
+        let mut summary_clauses = Vec::new();
+
+        for f in failures {
+            rejected_policy_ids.push(f.policy_id.clone());
+            match &f.reason {
+                AnchorRejectReason::CosineBelowAnchor { measured, minimum } => {
+                    forbid_2bit_quant = true;
+                    summary_clauses.push(format!(
+                        "AVOID_LOW_COSINE(cell={},cos={measured:.4}<{minimum:.3})",
+                        f.target_cell.as_str()
+                    ));
+                }
+                AnchorRejectReason::FuelExhausted { executed_steps, .. } => {
+                    summary_clauses.push(format!("AVOID_OVER_FUEL(steps={executed_steps}>150)"));
+                }
+                AnchorRejectReason::DidNotBeatElite {
+                    candidate_tps,
+                    current_elite_tps,
+                } => {
+                    summary_clauses.push(format!(
+                        "BEAT_INCUMBENT(cell={},cand={candidate_tps:.2}<=elite={current_elite_tps:.2})",
+                        f.target_cell.as_str()
+                    ));
+                }
+                _ => {}
+            }
+        }
+
+        let prompt_summary = if summary_clauses.is_empty() {
+            "NEG_CONSTRAINTS: NONE".to_string()
+        } else {
+            format!("NEG_CONSTRAINTS: {}", summary_clauses.join("; "))
+        };
+
+        Self {
+            forbid_2bit_quant,
+            rejected_policy_ids,
+            low_tps_outputs: Vec::new(),
+            prompt_summary,
+        }
+    }
+
+    /// Deterministically hashes the target regime + negative constraint prompt into a valid
+    /// `Qwen2.5-Coder` seed token (`0 .. 151_936`).
+    pub fn prompt_seed_token(&self, cell: RegimeCell, proposal_index: u32, seed: u64) -> u32 {
+        let mut h = seed ^ ((cell as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        h ^= (proposal_index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        for b in self.prompt_summary.bytes() {
+            h = h.wrapping_mul(1099511628211).wrapping_add(b as u64);
+        }
+        (h % 151_936) as u32
+    }
+}
+
+/// Finite-state grammar slot for syntax-guided Policy VM AST synthesis.
+/// Guarantees every emitted `PolicyProgram` is 100% syntactically valid, uses valid registers
+/// `r0..r15`, guards divisors with `Clamp(lo >= 1.0)`, and stays strictly `<= 150` fuel!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrammarAstSlot {
+    QuantBits,
+    ErrorBeta,
+    JitterGateRatio,
+    CalmRttScale,
+    BurstRttScale,
+    JitterWeight,
+    BdpLookaheadScale,
+    RollbackThreshold,
+}
+
+impl GrammarAstSlot {
+    pub const ALL: [GrammarAstSlot; 8] = [
+        GrammarAstSlot::QuantBits,
+        GrammarAstSlot::ErrorBeta,
+        GrammarAstSlot::JitterGateRatio,
+        GrammarAstSlot::CalmRttScale,
+        GrammarAstSlot::BurstRttScale,
+        GrammarAstSlot::JitterWeight,
+        GrammarAstSlot::BdpLookaheadScale,
+        GrammarAstSlot::RollbackThreshold,
+    ];
+
+    /// Grammar modulo mask `(modulus, allowed_remainder)` restricting `Qwen2.5-Coder`'s 151,936
+    /// vocabulary to valid production tokens for this AST non-terminal.
+    pub fn logit_grammar_mask(self) -> (u32, u32) {
+        match self {
+            GrammarAstSlot::QuantBits => (8, 0),
+            GrammarAstSlot::ErrorBeta => (8, 1),
+            GrammarAstSlot::JitterGateRatio => (8, 2),
+            GrammarAstSlot::CalmRttScale => (8, 3),
+            GrammarAstSlot::BurstRttScale => (8, 4),
+            GrammarAstSlot::JitterWeight => (8, 5),
+            GrammarAstSlot::BdpLookaheadScale => (8, 6),
+            GrammarAstSlot::RollbackThreshold => (8, 7),
+        }
+    }
+}
+
+/// Structured Policy AST parameters decoded from grammar-masked `Qwen2.5-Coder` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SynthesizedAstGenome {
+    pub q_bits: f32,
+    pub error_beta: f32,
+    pub jitter_ratio_gate: f32,
+    pub calm_rtt_coeff: f32,
+    pub burst_rtt_coeff: f32,
+    pub jit_coeff: f32,
+    pub bdp_node_scale: f32,
+    pub rollback_threshold: f32,
+    pub emit_aux_padding_ops: u8,
+}
+
+impl SynthesizedAstGenome {
+    pub fn default_anchor() -> Self {
+        Self {
+            q_bits: 6.0,
+            error_beta: 0.78,
+            jitter_ratio_gate: 0.20,
+            calm_rtt_coeff: 0.22,
+            burst_rtt_coeff: 0.34,
+            jit_coeff: 0.45,
+            bdp_node_scale: 0.015,
+            rollback_threshold: 0.980,
+            emit_aux_padding_ops: 2,
+        }
+    }
+
+    /// Compiles the grammar-validated AST into a 100% syntactically valid `<= 150`-fuel `PolicyProgram`
+    /// combining `SelectGt` jitter-ratio branching, BDP lookahead scaling, adaptive quantization bits,
+    /// and GGPO rollback threshold formulas.
+    pub fn compile_to_vm_program(&self, policy_id: String, generation: u32) -> PolicyProgram {
+        let mut instructions = Vec::with_capacity(32);
+
+        // Optional scratch warm-up instructions (kept well under 150-fuel ceiling).
+        for k in 0..self.emit_aux_padding_ops.min(6) {
+            let reg = 5 + (k % 5);
+            instructions.push(VmOp::LoadConst {
+                dst: reg,
+                val: (k as f32) * 0.1,
+            });
+            instructions.push(VmOp::Abs { dst: reg, src: reg });
+        }
+
+        // 1. Adaptive quantization bits (r10) & Error-Feedback beta (r11)
+        instructions.push(VmOp::LoadConst {
+            dst: 10,
+            val: self.q_bits,
+        });
+        instructions.push(VmOp::LoadConst {
+            dst: 11,
+            val: self.error_beta.clamp(0.05, 0.98),
+        });
+
+        // 2. Jitter-ratio branching via SelectGt:
+        // r5 = clamp(rtt_ms, 1.0, 5000.0) -> safe non-zero denominator!
+        // r6 = jitter_ms / r5
+        instructions.push(VmOp::Clamp {
+            dst: 5,
+            src: 0,
+            lo: 1.0,
+            hi: 5000.0,
+        });
+        instructions.push(VmOp::Div { dst: 6, a: 1, b: 5 });
+        instructions.push(VmOp::LoadConst {
+            dst: 7,
+            val: self.jitter_ratio_gate.clamp(0.02, 0.65),
+        });
+        instructions.push(VmOp::LoadConst {
+            dst: 8,
+            val: self.burst_rtt_coeff.clamp(0.05, 0.65),
+        });
+        instructions.push(VmOp::LoadConst {
+            dst: 9,
+            val: self.calm_rtt_coeff.clamp(0.05, 0.55),
+        });
+        instructions.push(VmOp::SelectGt {
+            dst: 5,
+            lhs: 6,
+            rhs: 7,
+            if_true: 8,
+            if_false: 9,
+        });
+
+        // 3. Metronome tick_ms (r12) = clamp(selected_rtt_coeff * rtt_ms + jit_coeff * jitter_ms, 80, 450)
+        instructions.push(VmOp::Mul { dst: 6, a: 0, b: 5 });
+        instructions.push(VmOp::LoadConst {
+            dst: 7,
+            val: self.jit_coeff.clamp(0.02, 1.10),
+        });
+        instructions.push(VmOp::Mul { dst: 8, a: 1, b: 7 });
+        instructions.push(VmOp::Add { dst: 9, a: 6, b: 8 });
+        instructions.push(VmOp::Clamp {
+            dst: 12,
+            src: 9,
+            lo: MIN_TICK_MS,
+            hi: MAX_TICK_MS,
+        });
+
+        // 4. Bandwidth-delay-product (BDP) speculative lookahead scaling (r13):
+        // r13 = clamp(upload_mbps * tick_ms * bdp_node_scale * ema_accept_rate, 2, 28)
+        instructions.push(VmOp::Mul { dst: 5, a: 2, b: 12 });
+        instructions.push(VmOp::LoadConst {
+            dst: 6,
+            val: self.bdp_node_scale.clamp(0.001, 0.060),
+        });
+        instructions.push(VmOp::Mul { dst: 7, a: 5, b: 6 });
+        instructions.push(VmOp::Mul { dst: 8, a: 7, b: 4 });
+        instructions.push(VmOp::Clamp {
+            dst: 13,
+            src: 8,
+            lo: MIN_LOOKAHEAD_NODES as f32,
+            hi: MAX_LOOKAHEAD_NODES as f32,
+        });
+
+        // 5. GGPO rollback threshold formula (r14)
+        instructions.push(VmOp::LoadConst {
+            dst: 14,
+            val: self.rollback_threshold.clamp(0.92, 0.998),
+        });
+
+        PolicyProgram {
+            policy_id,
+            generation,
+            author: "qwen2.5-coder-apk-ring".to_string(),
+            instructions,
+        }
+    }
+}
+
+/// Complete record of a single synthesized proposal and its 1-2 GB Canary Judge receipt.
+#[derive(Clone, Debug)]
+pub struct SynthesizedProposalBundle {
+    pub target_cell: RegimeCell,
+    pub program: PolicyProgram,
+    pub canary_verdict: CanarySandboxVerdict,
+    pub local_eval: Option<CandidateEvaluation>,
+    pub ring_tokens_decoded: usize,
+    pub lan_wire_bytes_used: usize,
+}
+
+/// Collaborative Policy Synthesizer running grammar-masked `Qwen2.5-Coder` token decoding across
+/// the 2-4 phone LAN ring, coupled with local Anchor pre-scoring and mandatory 1-2 GB Canary verification.
+pub struct CollaborativePolicySynthesizer {
+    seed: u64,
+    rng: DeterministicRng,
+    proposal_counter: u32,
+    known_elites: [Option<(SynthesizedAstGenome, f32)>; 4],
+    observed_failures: Vec<FailedHypothesis>,
+}
+
+impl CollaborativePolicySynthesizer {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            rng: DeterministicRng::new(seed),
+            proposal_counter: 0,
+            known_elites: [None, None, None, None],
+            observed_failures: Vec::new(),
+        }
+    }
+
+    pub fn ingest_failed_hypotheses(&mut self, failures: &[FailedHypothesis]) {
+        for f in failures {
+            if self.observed_failures.len() >= 128 {
+                self.observed_failures.remove(0);
+            }
+            self.observed_failures.push(f.clone());
+        }
+    }
+
+    /// Synthesizes the next grammar-constrained Policy VM candidate using the collaborative 4-phone
+    /// LAN ring (`ring`) and verifies it inside the mandatory 1-2 GB phone Canary Sandbox!
+    pub fn propose_next_with_ring(
+        &mut self,
+        ring: &CollaborativeLanRing,
+        explicit_target: Option<RegimeCell>,
+    ) -> Result<SynthesizedProposalBundle, String> {
+        self.proposal_counter += 1;
+        let gen = self.proposal_counter;
+
+        // Round-robin regime selection when no explicit Forge bottleneck cell is pinned.
+        let target_cell = explicit_target
+            .unwrap_or_else(|| RegimeCell::ALL[((gen as usize) - 1) % RegimeCell::ALL.len()]);
+        let cell_idx = target_cell as usize;
+
+        let neg_filter = NegativeConstraintFilter::from_failed_hypotheses(&self.observed_failures);
+        let mut prev_tok = neg_filter.prompt_seed_token(target_cell, gen, self.seed);
+
+        // Per-proposal Wi-Fi LAN TCP wire budget (`6.5 KB` per proposal keeps 2.4 GHz drawer phones cool).
+        // Each collaborative token step exchanges activation vectors across 4 stages + 4x 64-byte Top-8 packets.
+        let max_lan_wire_budget_bytes = 6_600usize;
+        let hidden_dim = 64usize;
+        let per_step_lan_wire_bytes =
+            ring.plan.stages.len() * (hidden_dim * 4 + 32) + ring.plan.stages.len() * 64;
+        let max_ring_tokens = (max_lan_wire_budget_bytes / per_step_lan_wire_bytes.max(1)).clamp(1, 8);
+
+        let mut decoded_tokens = Vec::with_capacity(max_ring_tokens);
+        for slot_idx in 0..max_ring_tokens {
+            let slot = GrammarAstSlot::ALL[slot_idx % GrammarAstSlot::ALL.len()];
+            let mask = slot.logit_grammar_mask();
+            let top8 = ring.forward_collaborative_token(prev_tok, Some(mask))?;
+            // Sample among Top-8 grammar-valid tokens using deterministic PRNG rank diversity.
+            let rank = self.rng.next_range_usize(0, 4);
+            let chosen_tok = top8.entries[rank].0;
+            decoded_tokens.push(chosen_tok);
+            prev_tok = chosen_tok;
+        }
+        let lan_wire_bytes_used = decoded_tokens.len() * per_step_lan_wire_bytes;
+
+        let genome = self.decode_tokens_to_genome(cell_idx, &decoded_tokens, &neg_filter);
+        let policy_id = format!(
+            "apk-qwen-g{gen:03}-{}-{:04x}",
+            target_cell.as_str().to_lowercase(),
+            self.rng.next_u32() & 0xFFFF
+        );
+        let program = genome.compile_to_vm_program(policy_id.clone(), gen);
+
+        let canonical_inputs = target_cell.canonical_inputs();
+        let (preview_arr, declared_steps) = match program.evaluate(&canonical_inputs) {
+            Ok((out, steps)) => (
+                [
+                    out.quant_bits as f32,
+                    out.error_beta,
+                    out.tick_ms,
+                    out.lookahead_nodes as f32,
+                    out.rollback_threshold,
+                ],
+                steps,
+            ),
+            Err(_) => ([4.0, 0.7, 180.0, 6.0, 0.98], program.instructions.len()),
+        };
+
+        // Mandatory verification on the 1-2 GB Edge Canary Judge phone over LAN TCP!
+        let canary_payload = CanarySandboxPayload {
+            policy_id,
+            declared_vm_steps: declared_steps,
+            estimated_state_bytes: program.instructions.len() * 64 + 512 * 1024,
+            register_probes: vec![[
+                canonical_inputs.rtt_ms,
+                canonical_inputs.jitter_ms,
+                canonical_inputs.upload_mbps,
+                canonical_inputs.free_ram_mb,
+                canonical_inputs.ema_accept_rate,
+            ]],
+            expected_outputs_preview: preview_arr,
+        };
+        let canary_verdict = ring.verify_candidate_on_canary_phone(canary_payload)?;
+
+        let local_eval = if canary_verdict.passed {
+            match evaluate_local_anchor_guard(&program, target_cell, &canonical_inputs) {
+                Ok(ev) => {
+                    let should_update = match self.known_elites[cell_idx] {
+                        None => true,
+                        Some((_, best_tps)) => ev.effective_tokens_per_sec > best_tps,
+                    };
+                    if should_update {
+                        self.known_elites[cell_idx] = Some((genome, ev.effective_tokens_per_sec));
+                    }
+                    Some(ev)
+                }
+                Err((reason, steps, cos)) => {
+                    self.ingest_failed_hypotheses(&[FailedHypothesis {
+                        policy_id: program.policy_id.clone(),
+                        target_cell,
+                        reason,
+                        measured_cosine: cos,
+                        measured_tps: None,
+                        vm_steps: steps,
+                    }]);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(SynthesizedProposalBundle {
+            target_cell,
+            program,
+            canary_verdict,
+            local_eval,
+            ring_tokens_decoded: decoded_tokens.len(),
+            lan_wire_bytes_used,
+        })
+    }
+
+    fn decode_tokens_to_genome(
+        &mut self,
+        _cell_idx: usize,
+        tokens: &[u32],
+        neg_filter: &NegativeConstraintFilter,
+    ) -> SynthesizedAstGenome {
+        let tok_unit = |idx: usize, fallback_rng: &mut DeterministicRng| -> f32 {
+            if let Some(&t) = tokens.get(idx) {
+                (((t / 8) % 1024) as f32 + 0.5) / 1024.0
+            } else {
+                fallback_rng.next_f32()
+            }
+        };
+
+        // Generation-1 M3 baseline grammar decoder: direct token-to-AST production mapping
+        // over broad protocol parameter intervals, honoring explicit negative-constraint 2-bit masks.
+        let bit_pool: &[f32] = if neg_filter.forbid_2bit_quant {
+            &[4.0, 6.0, 8.0]
+        } else {
+            &[2.0, 4.0, 6.0, 8.0]
+        };
+        let q_idx = ((tok_unit(0, &mut self.rng) * (bit_pool.len() as f32)) as usize)
+            .min(bit_pool.len() - 1);
+        let q_bits = bit_pool[q_idx];
+        let error_beta = 0.20 + 0.75 * tok_unit(1, &mut self.rng);
+        let jitter_ratio_gate = 0.06 + 0.44 * tok_unit(2, &mut self.rng);
+        let calm_rtt_coeff = 0.14 + 0.36 * tok_unit(3, &mut self.rng);
+        let burst_rtt_coeff = 0.18 + 0.40 * tok_unit(4, &mut self.rng);
+        let jit_coeff = 0.10 + 0.85 * tok_unit(5, &mut self.rng);
+        let bdp_node_scale = 0.002 + 0.036 * tok_unit(6, &mut self.rng);
+        let rollback_threshold = 0.940 + 0.056 * tok_unit(7, &mut self.rng);
+
+        SynthesizedAstGenome {
+            q_bits,
+            error_beta,
+            jitter_ratio_gate,
+            calm_rtt_coeff,
+            burst_rtt_coeff,
+            jit_coeff,
+            bdp_node_scale,
+            rollback_threshold,
+            emit_aux_padding_ops: 3,
+        }
+    }
+}
