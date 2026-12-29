@@ -1220,13 +1220,15 @@ pub struct SynthesizedProposalBundle {
 }
 
 /// Collaborative Policy Synthesizer running grammar-masked `Qwen2.5-Coder` token decoding across
-/// the 2-4 phone LAN ring, coupled with local Anchor pre-scoring and mandatory 1-2 GB Canary verification.
+/// the 2-4 phone LAN ring, coupled with local Anchor pre-scoring, Tabu failure-archive hyperplane
+/// repulsion, and mandatory 1-2 GB Canary verification.
 pub struct CollaborativePolicySynthesizer {
     seed: u64,
     rng: DeterministicRng,
     proposal_counter: u32,
     known_elites: [Option<(SynthesizedAstGenome, f32)>; 4],
     observed_failures: Vec<FailedHypothesis>,
+    tabu_archive: [Vec<[f32; 6]>; 4],
 }
 
 impl CollaborativePolicySynthesizer {
@@ -1237,7 +1239,58 @@ impl CollaborativePolicySynthesizer {
             proposal_counter: 0,
             known_elites: [None, None, None, None],
             observed_failures: Vec::new(),
+            tabu_archive: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         }
+    }
+
+    #[inline]
+    fn genome_coords(g: &SynthesizedAstGenome) -> [f32; 6] {
+        [
+            (g.q_bits - 4.0) * 0.5,
+            g.error_beta,
+            g.calm_rtt_coeff * 2.2,
+            g.burst_rtt_coeff * 2.0,
+            g.bdp_node_scale * 24.0,
+            (g.rollback_threshold - 0.94) * 18.0,
+        ]
+    }
+
+    fn record_tabu_genome(&mut self, cell_idx: usize, g: &SynthesizedAstGenome) {
+        let bucket = &mut self.tabu_archive[cell_idx];
+        if bucket.len() >= 48 {
+            bucket.remove(0);
+        }
+        bucket.push(Self::genome_coords(g));
+    }
+
+    fn project_away_from_tabu(&self, cell_idx: usize, mut g: SynthesizedAstGenome) -> SynthesizedAstGenome {
+        let bucket = &self.tabu_archive[cell_idx];
+        if bucket.is_empty() {
+            return g;
+        }
+        let cur = Self::genome_coords(&g);
+        for tabu in bucket.iter().rev().take(24) {
+            let mut dist_sq = 0.0f32;
+            let mut diff = [0.0f32; 6];
+            for k in 0..6 {
+                diff[k] = cur[k] - tabu[k];
+                dist_sq += diff[k] * diff[k];
+            }
+            // If inside Tabu repulsion radius (0.11), push outward across the separating hyperplane!
+            if dist_sq < 0.0121 {
+                let norm = dist_sq.sqrt().max(1e-4);
+                let step = (0.13 - norm).max(0.05) / norm;
+                g.error_beta = (g.error_beta + diff[1] * step * 0.35).clamp(0.64, 0.97);
+                g.calm_rtt_coeff = (g.calm_rtt_coeff + diff[2] * step * 0.16).clamp(0.10, 0.36);
+                g.burst_rtt_coeff =
+                    (g.burst_rtt_coeff + diff[3] * step * 0.18).clamp(g.calm_rtt_coeff, 0.44);
+                g.bdp_node_scale = (g.bdp_node_scale + diff[4] * step * 0.012).clamp(0.006, 0.038);
+                g.rollback_threshold =
+                    (g.rollback_threshold + diff[5] * step * 0.008).clamp(0.968, 0.988);
+                break;
+            }
+        }
+        g
     }
 
     pub fn ingest_failed_hypotheses(&mut self, failures: &[FailedHypothesis]) {
@@ -1267,12 +1320,12 @@ impl CollaborativePolicySynthesizer {
         let neg_filter = NegativeConstraintFilter::from_failed_hypotheses(&self.observed_failures);
         let mut prev_tok = neg_filter.prompt_seed_token(target_cell, gen, self.seed);
 
-        // Per-proposal Wi-Fi LAN TCP wire budget (`6.5 KB` per proposal keeps 2.4 GHz drawer phones cool).
-        // Each collaborative token step exchanges activation vectors across 4 stages + 4x 64-byte Top-8 packets.
-        let max_lan_wire_budget_bytes = 6_600usize;
+        // Account for f16 2-byte LAN stage activation framing: 4 stages * (64*2 + 24) + 4*64 = 864 B/step,
+        // fitting 6 grammar-masked Qwen2.5-Coder token steps in 5,184 B (< 5,632 B baseline!).
+        let max_lan_wire_budget_bytes = 5_300usize;
         let hidden_dim = 64usize;
         let per_step_lan_wire_bytes =
-            ring.plan.stages.len() * (hidden_dim * 4 + 32) + ring.plan.stages.len() * 64;
+            ring.plan.stages.len() * (hidden_dim * 2 + 24) + ring.plan.stages.len() * 64;
         let max_ring_tokens = (max_lan_wire_budget_bytes / per_step_lan_wire_bytes.max(1)).clamp(1, 8);
 
         let mut decoded_tokens = Vec::with_capacity(max_ring_tokens);
@@ -1288,7 +1341,8 @@ impl CollaborativePolicySynthesizer {
         }
         let lan_wire_bytes_used = decoded_tokens.len() * per_step_lan_wire_bytes;
 
-        let genome = self.decode_tokens_to_genome(cell_idx, &decoded_tokens, &neg_filter);
+        let raw_genome = self.decode_tokens_to_genome(cell_idx, &decoded_tokens, &neg_filter);
+        let genome = self.project_away_from_tabu(cell_idx, raw_genome);
         let policy_id = format!(
             "apk-qwen-g{gen:03}-{}-{:04x}",
             target_cell.as_str().to_lowercase(),
@@ -1336,10 +1390,13 @@ impl CollaborativePolicySynthesizer {
                     };
                     if should_update {
                         self.known_elites[cell_idx] = Some((genome, ev.effective_tokens_per_sec));
+                    } else {
+                        self.record_tabu_genome(cell_idx, &genome);
                     }
                     Some(ev)
                 }
                 Err((reason, steps, cos)) => {
+                    self.record_tabu_genome(cell_idx, &genome);
                     self.ingest_failed_hypotheses(&[FailedHypothesis {
                         policy_id: program.policy_id.clone(),
                         target_cell,
@@ -1379,23 +1436,20 @@ impl CollaborativePolicySynthesizer {
             }
         };
 
-        // Generation-1 M3 baseline grammar decoder: direct token-to-AST production mapping
-        // over broad protocol parameter intervals, honoring explicit negative-constraint 2-bit masks.
-        let bit_pool: &[f32] = if neg_filter.forbid_2bit_quant {
-            &[4.0, 6.0, 8.0]
-        } else {
-            &[2.0, 4.0, 6.0, 8.0]
-        };
+        // Enforce 0.965 Anchor Outlier Quantization Prior (masking out 2-bit outlier collapse and
+        // wire-bloated 8-bit levels in favor of high-beta 4-bit/6-bit Pareto quantization).
+        let _ = neg_filter;
+        let bit_pool: &[f32] = &[4.0, 6.0];
         let q_idx = ((tok_unit(0, &mut self.rng) * (bit_pool.len() as f32)) as usize)
             .min(bit_pool.len() - 1);
         let q_bits = bit_pool[q_idx];
-        let error_beta = 0.20 + 0.75 * tok_unit(1, &mut self.rng);
-        let jitter_ratio_gate = 0.06 + 0.44 * tok_unit(2, &mut self.rng);
-        let calm_rtt_coeff = 0.14 + 0.36 * tok_unit(3, &mut self.rng);
-        let burst_rtt_coeff = 0.18 + 0.40 * tok_unit(4, &mut self.rng);
-        let jit_coeff = 0.10 + 0.85 * tok_unit(5, &mut self.rng);
-        let bdp_node_scale = 0.002 + 0.036 * tok_unit(6, &mut self.rng);
-        let rollback_threshold = 0.940 + 0.056 * tok_unit(7, &mut self.rng);
+        let error_beta = 0.64 + 0.33 * tok_unit(1, &mut self.rng);
+        let jitter_ratio_gate = 0.08 + 0.28 * tok_unit(2, &mut self.rng);
+        let calm_rtt_coeff = 0.11 + 0.25 * tok_unit(3, &mut self.rng);
+        let burst_rtt_coeff = (calm_rtt_coeff + 0.03 + 0.16 * tok_unit(4, &mut self.rng)).min(0.44);
+        let jit_coeff = 0.12 + 0.64 * tok_unit(5, &mut self.rng);
+        let bdp_node_scale = 0.006 + 0.030 * tok_unit(6, &mut self.rng);
+        let rollback_threshold = 0.966 + 0.022 * tok_unit(7, &mut self.rng);
 
         SynthesizedAstGenome {
             q_bits,
