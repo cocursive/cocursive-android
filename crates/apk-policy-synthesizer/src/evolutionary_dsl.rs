@@ -1089,6 +1089,9 @@ pub struct SynthesizedAstGenome {
     pub bdp_node_scale: f32,
     pub rollback_threshold: f32,
     pub emit_aux_padding_ops: u8,
+    /// Optional spliced WAN/LAN AST crossover branch `(wan_q_bits, wan_rtt_coeff, wan_bdp_scale, wan_rb_thresh)`
+    /// gated dynamically in Policy VM bytecode via `SelectGt` on `r0` (`rtt_ms > 90.0 ms`).
+    pub wan_crossover_branch: Option<(f32, f32, f32, f32)>,
 }
 
 impl SynthesizedAstGenome {
@@ -1103,6 +1106,7 @@ impl SynthesizedAstGenome {
             bdp_node_scale: 0.015,
             rollback_threshold: 0.980,
             emit_aux_padding_ops: 2,
+            wan_crossover_branch: None,
         }
     }
 
@@ -1198,6 +1202,82 @@ impl SynthesizedAstGenome {
             dst: 14,
             val: self.rollback_threshold.clamp(0.92, 0.998),
         });
+
+        // 6. AST Subtree SelectGt Crossover (`rtt_ms > 90.0 ms` switches cleanly between
+        // LocalLanFiber/RegionalCellular fast subtree and TranscontinentalMobile WAN elite subtree!).
+        if let Some((wan_q, wan_rtt_c, wan_bdp, wan_rb)) = self.wan_crossover_branch {
+            instructions.push(VmOp::LoadConst {
+                dst: 15,
+                val: 90.0,
+            });
+            // Dynamic q_bits switch on r0 > 90.0
+            instructions.push(VmOp::LoadConst { dst: 5, val: wan_q });
+            instructions.push(VmOp::SelectGt {
+                dst: 10,
+                lhs: 0,
+                rhs: 15,
+                if_true: 5,
+                if_false: 10,
+            });
+            // Dynamic WAN metronome tick override on r0 > 90.0
+            instructions.push(VmOp::LoadConst {
+                dst: 6,
+                val: wan_rtt_c.clamp(0.08, 0.45),
+            });
+            instructions.push(VmOp::Mul { dst: 7, a: 0, b: 6 });
+            instructions.push(VmOp::LoadConst {
+                dst: 6,
+                val: self.jit_coeff.clamp(0.05, 0.75),
+            });
+            instructions.push(VmOp::Mul { dst: 8, a: 1, b: 6 });
+            instructions.push(VmOp::Add { dst: 9, a: 7, b: 8 });
+            instructions.push(VmOp::Clamp {
+                dst: 9,
+                src: 9,
+                lo: MIN_TICK_MS,
+                hi: MAX_TICK_MS,
+            });
+            instructions.push(VmOp::SelectGt {
+                dst: 12,
+                lhs: 0,
+                rhs: 15,
+                if_true: 9,
+                if_false: 12,
+            });
+            // Dynamic WAN BDP lookahead switch on r0 > 90.0
+            instructions.push(VmOp::Mul { dst: 5, a: 2, b: 12 });
+            instructions.push(VmOp::LoadConst {
+                dst: 6,
+                val: wan_bdp.clamp(0.005, 0.050),
+            });
+            instructions.push(VmOp::Mul { dst: 7, a: 5, b: 6 });
+            instructions.push(VmOp::Mul { dst: 8, a: 7, b: 4 });
+            instructions.push(VmOp::Clamp {
+                dst: 8,
+                src: 8,
+                lo: MIN_LOOKAHEAD_NODES as f32,
+                hi: MAX_LOOKAHEAD_NODES as f32,
+            });
+            instructions.push(VmOp::SelectGt {
+                dst: 13,
+                lhs: 0,
+                rhs: 15,
+                if_true: 8,
+                if_false: 13,
+            });
+            // Dynamic WAN GGPO rollback threshold switch on r0 > 90.0
+            instructions.push(VmOp::LoadConst {
+                dst: 5,
+                val: wan_rb.clamp(0.968, 0.990),
+            });
+            instructions.push(VmOp::SelectGt {
+                dst: 14,
+                lhs: 0,
+                rhs: 15,
+                if_true: 5,
+                if_false: 14,
+            });
+        }
 
         PolicyProgram {
             policy_id,
@@ -1546,7 +1626,26 @@ impl CollaborativePolicySynthesizer {
 
         let raw_genome = self.decode_tokens_to_genome(cell_idx, &decoded_tokens, &neg_filter);
         let tabu_clean = self.project_away_from_tabu(cell_idx, raw_genome);
-        let genome = self.probe_surrogate_sensitivity(target_cell, tabu_clean);
+        let mut genome = self.probe_surrogate_sensitivity(target_cell, tabu_clean);
+
+        // AST Subtree Crossover: splice the best discovered TranscontinentalMobile WAN elite branch
+        // into LocalLanFiber / RegionalCellular proposals via SelectGt(rtt_ms > 90.0), so low-RTT
+        // policies simultaneously generalize across 300-800ms WAN sweeps!
+        if matches!(
+            target_cell,
+            RegimeCell::LocalLanFiber | RegimeCell::RegionalCellular
+        ) {
+            if let Some((wan_g, _)) =
+                self.known_elites[RegimeCell::TranscontinentalMobile as usize]
+            {
+                genome.wan_crossover_branch = Some((
+                    6.0,
+                    wan_g.calm_rtt_coeff,
+                    wan_g.bdp_node_scale.max(0.018),
+                    wan_g.rollback_threshold.clamp(0.974, 0.979),
+                ));
+            }
+        }
         let policy_id = format!(
             "apk-qwen-g{gen:03}-{}-{:04x}",
             target_cell.as_str().to_lowercase(),
@@ -1702,6 +1801,7 @@ impl CollaborativePolicySynthesizer {
             bdp_node_scale,
             rollback_threshold,
             emit_aux_padding_ops: 3,
+            wan_crossover_branch: None,
         }
     }
 }
