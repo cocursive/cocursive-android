@@ -9,7 +9,7 @@ use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
 use apk_policy_synthesizer::evolutionary_dsl::{
     CollaborativePolicySynthesizer, RING_BENCHMARK_SEED,
 };
-use apk_policy_synthesizer::forge_client::ForgeHttpClient;
+use apk_policy_synthesizer::forge_client::{normalize_forge_base_url, ForgeHttpClient};
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::path::PathBuf;
@@ -25,9 +25,6 @@ pub type JFloat = f32;
 pub type JNIEnv = *const JNINativeInterface;
 
 /// Standard JNI 1.2 `JNINativeInterface_` vtable layout (frozen across Android API 23..36 & OpenJDK).
-/// Slots `0..169` match the exact C struct offsets so `GetStringUTFChars` (169),
-/// `ReleaseStringUTFChars` (170), and `NewStringUTF` (167) resolve identically on 32-bit `armeabi-v7a`
-/// and 64-bit `arm64-v8a`.
 #[repr(C)]
 pub struct JNINativeInterface {
     pub reserved_0_to_166: [*const c_void; 167],
@@ -127,6 +124,7 @@ pub fn init_ring_node_json(config_json: &str) -> String {
     } else {
         DisplayPanelType::IpsLcd
     };
+    let normalized_server_url = normalize_forge_base_url(&cfg.server_url);
 
     let guard = HardwareNodeGuard {
         node_id: cfg.node_id.clone(),
@@ -140,7 +138,10 @@ pub fn init_ring_node_json(config_json: &str) -> String {
 
     let resp = serde_json::json!({
         "ok": true,
+        "event": "ring_init",
         "node_id": cfg.node_id,
+        "server_url": normalized_server_url,
+        "display_is_oled": cfg.display_is_oled,
         "tier": format!("{:?}", ram_budget.tier),
         "effective_resident_cap_mb": ram_budget.effective_resident_cap_mb,
         "recommended_threads": thread_plan.recommended_threads,
@@ -150,7 +151,7 @@ pub fn init_ring_node_json(config_json: &str) -> String {
     if let Ok(mut slot) = state_lock().lock() {
         *slot = Some(NativeEngineState {
             guard,
-            server_url: cfg.server_url,
+            server_url: normalized_server_url,
             vault_dir: PathBuf::from(cfg.vault_dir),
             synthesizer: CollaborativePolicySynthesizer::new(RING_BENCHMARK_SEED),
             checkpoints_saved: 0,
@@ -160,6 +161,36 @@ pub fn init_ring_node_json(config_json: &str) -> String {
     }
 
     resp.to_string()
+}
+
+/// Live hot-reload of `server_url` and `display_is_oled` while the Foreground Service is running,
+/// preserving evolved `CollaborativePolicySynthesizer` state and proposal/promotion counters.
+pub fn update_runtime_config_json(server_url: &str, display_is_oled: bool) -> String {
+    let Ok(mut guard_lock) = state_lock().lock() else {
+        return serde_json::json!({"ok": false, "error": "mutex poisoned"}).to_string();
+    };
+    let Some(engine) = guard_lock.as_mut() else {
+        return serde_json::json!({"ok": false, "error": "engine not initialized"}).to_string();
+    };
+
+    if !server_url.trim().is_empty() {
+        engine.server_url = normalize_forge_base_url(server_url);
+    }
+    engine.guard.display_panel = if display_is_oled {
+        DisplayPanelType::Oled
+    } else {
+        DisplayPanelType::IpsLcd
+    };
+
+    serde_json::json!({
+        "ok": true,
+        "event": "runtime_config_updated",
+        "server_url": engine.server_url,
+        "display_is_oled": display_is_oled,
+        "proposals_evaluated": engine.proposals_evaluated,
+        "promotions_submitted": engine.promotions_submitted,
+    })
+    .to_string()
 }
 
 /// Pure-Rust core backing `nativeEvaluateHardwareTick`.
@@ -195,12 +226,16 @@ pub fn evaluate_hardware_tick_json(
 
     serde_json::json!({
         "ok": true,
+        "event": "hw_tick",
         "allow_compute": decision.allow_compute,
         "thermal_state": format!("{:?}", decision.thermal_state),
+        "temp_c": battery_temp_c,
+        "battery_pct": pct_u8,
         "recommended_threads": decision.recommended_threads,
         "enable_black_oled_activity": decision.enable_black_oled_activity,
         "plug_webhook_action": decision.plug_webhook_action.map(|a| a.as_str()),
         "canary_sandbox_limit_mb": decision.canary_sandbox_limit_mb,
+        "effective_resident_cap_mb": engine.guard.ram_budget.effective_resident_cap_mb,
     })
     .to_string()
 }
@@ -217,21 +252,30 @@ pub fn run_forge_optimization_step_json() -> String {
     if !engine.guard.thermal_controller.is_compute_allowed() {
         return serde_json::json!({
             "ok": true,
+            "event": "thermal_pause",
             "paused_for_thermal": true,
             "temp_c": engine.guard.thermal_controller.last_temp_c(),
+            "proposals_evaluated": engine.proposals_evaluated,
+            "promotions_submitted": engine.promotions_submitted,
         })
         .to_string();
     }
 
     let mut client = ForgeHttpClient::new(engine.server_url.clone());
-    let (target_cell, incumbent_tps) = match client.fetch_job() {
+    let active_url = client.base_url().to_string();
+    let (target_cell, incumbent_tps, forge_online, forge_error) = match client.fetch_job() {
         Ok(job) => {
             engine
                 .synthesizer
                 .ingest_failed_hypotheses(&job.recent_failed_hypotheses);
-            (Some(job.weakest_cell), job.current_elite.effective_tokens_per_sec)
+            (
+                Some(job.weakest_cell),
+                job.current_elite.effective_tokens_per_sec,
+                true,
+                None,
+            )
         }
-        Err(_) => (None, 0.0),
+        Err(err) => (None, 0.0, false, Some(err)),
     };
 
     let _ = std::fs::create_dir_all(&engine.vault_dir);
@@ -282,27 +326,49 @@ pub fn run_forge_optimization_step_json() -> String {
         Ok(bundle) => {
             engine.proposals_evaluated += 1;
             let mut promoted_on_server = false;
-            if let Some(ref ev) = bundle.local_eval {
-                if ev.effective_tokens_per_sec > incumbent_tps && incumbent_tps > 0.0 {
-                    if let Ok(sub) =
-                        client.submit_winning_policy(bundle.target_cell, &bundle.program)
-                    {
-                        if sub.promoted {
-                            promoted_on_server = true;
-                            engine.promotions_submitted += 1;
+            let mut submit_err: Option<String> = None;
+            if forge_online {
+                if let Some(ref ev) = bundle.local_eval {
+                    if ev.effective_tokens_per_sec > incumbent_tps && incumbent_tps > 0.0 {
+                        match client.submit_winning_policy(bundle.target_cell, &bundle.program) {
+                            Ok(sub) => {
+                                if sub.promoted {
+                                    promoted_on_server = true;
+                                    engine.promotions_submitted += 1;
+                                }
+                            }
+                            Err(e) => {
+                                submit_err = Some(e);
+                            }
                         }
                     }
                 }
             }
+            let vault_bytes = std::fs::metadata(&vault_path).map(|m| m.len()).unwrap_or(0);
+            let vault_decimal_mb = (vault_bytes as f64) / 1_000_000.0;
+            let link_state = if forge_online && submit_err.is_none() {
+                "ONLINE"
+            } else {
+                "ERR"
+            };
             serde_json::json!({
                 "ok": true,
+                "event": "forge_step",
+                "server_url": active_url,
+                "forge_online": forge_online && submit_err.is_none(),
+                "forge_link_state": link_state,
+                "forge_error": submit_err.or(forge_error),
                 "policy_id": bundle.program.policy_id,
                 "target_cell": bundle.target_cell.as_str(),
                 "canary_passed": bundle.canary_verdict.passed,
                 "local_tps": bundle.local_eval.as_ref().map(|e| e.effective_tokens_per_sec),
+                "incumbent_tps": incumbent_tps,
                 "anchor_cosine": bundle.local_eval.as_ref().map(|e| e.anchor_cosine),
+                "vm_steps": bundle.local_eval.as_ref().map(|e| e.vm_steps),
                 "promoted_on_server": promoted_on_server,
                 "proposals_evaluated": engine.proposals_evaluated,
+                "promotions_submitted": engine.promotions_submitted,
+                "vault_size_mb": (vault_decimal_mb * 100.0).round() / 100.0,
             })
             .to_string()
         }
@@ -332,13 +398,15 @@ pub fn checkpoint_and_shutdown_json() -> String {
         let _ = std::fs::write(&ckpt_path, ckpt_body.to_string());
         return serde_json::json!({
             "ok": true,
+            "event": "checkpoint",
             "checkpointed": true,
             "checkpoint_path": ckpt_path.to_string_lossy(),
             "proposals_evaluated": engine.proposals_evaluated,
+            "promotions_submitted": engine.promotions_submitted,
         })
         .to_string();
     }
-    serde_json::json!({"ok": true, "checkpointed": false}).to_string()
+    serde_json::json!({"ok": true, "event": "checkpoint", "checkpointed": false}).to_string()
 }
 
 // ============================================================================
@@ -354,6 +422,21 @@ pub unsafe extern "system" fn Java_io_aethermesh_optimizer_NativeBridge_nativeIn
     let result = std::panic::catch_unwind(|| {
         let input = jstring_to_rust(env, config_json).unwrap_or_else(|| "{}".to_string());
         init_ring_node_json(&input)
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"JNI panic caught\"}".to_string());
+    rust_to_jstring(env, &result)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aethermesh_optimizer_NativeBridge_nativeUpdateRuntimeConfig(
+    env: *mut JNIEnv,
+    _class: JClass,
+    server_url: JString,
+    display_is_oled: JBoolean,
+) -> JString {
+    let result = std::panic::catch_unwind(|| {
+        let url = jstring_to_rust(env, server_url).unwrap_or_default();
+        update_runtime_config_json(&url, display_is_oled != 0)
     })
     .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"JNI panic caught\"}".to_string());
     rust_to_jstring(env, &result)
@@ -461,7 +544,27 @@ mod tests {
             let _ = Box::from_raw(cfg_box as *mut String);
             assert!(init_out.contains("\"ok\":true"));
 
-            // Active batch at 33.0°C on Snapdragon OLED -> enable_black_oled_activity == true!
+            // Live hot-reload of OLED mode via nativeUpdateRuntimeConfig
+            let url_box = Box::into_raw(Box::new("http://127.0.0.1:9".to_string())) as JString;
+            let upd_jstr = Java_io_aethermesh_optimizer_NativeBridge_nativeUpdateRuntimeConfig(
+                &mut env_ptr,
+                core::ptr::null_mut(),
+                url_box,
+                0,
+            );
+            let upd_out = *Box::from_raw(upd_jstr as *mut String);
+            assert!(upd_out.contains("\"display_is_oled\":false"));
+
+            // Re-enable OLED live and verify Snapdragon OLED gate returns true at 33.0°C!
+            let upd2_jstr = Java_io_aethermesh_optimizer_NativeBridge_nativeUpdateRuntimeConfig(
+                &mut env_ptr,
+                core::ptr::null_mut(),
+                url_box,
+                1,
+            );
+            let _ = *Box::from_raw(upd2_jstr as *mut String);
+            let _ = Box::from_raw(url_box as *mut String);
+
             let tick_jstr = Java_io_aethermesh_optimizer_NativeBridge_nativeEvaluateHardwareTick(
                 &mut env_ptr,
                 core::ptr::null_mut(),
@@ -502,6 +605,7 @@ mod tests {
             let step_out = *Box::from_raw(step_jstr as *mut String);
             assert!(step_out.contains("\"ok\":true"));
             assert!(step_out.contains("\"canary_passed\":true"));
+            assert!(step_out.contains("\"forge_link_state\":\"ERR\""));
 
             let ckpt_jstr = Java_io_aethermesh_optimizer_NativeBridge_nativeCheckpointAndShutdown(
                 &mut env_ptr,

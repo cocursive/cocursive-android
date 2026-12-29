@@ -17,6 +17,11 @@ object NativeBridge {
 
     external fun nativeInitRingNode(configJson: String): String
 
+    external fun nativeUpdateRuntimeConfig(
+        serverUrl: String,
+        displayIsOled: Boolean
+    ): String
+
     external fun nativeEvaluateHardwareTick(
         batteryTempCelsius: Float,
         batteryPercent: Int,
