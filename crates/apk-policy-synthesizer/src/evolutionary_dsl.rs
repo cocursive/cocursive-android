@@ -1227,6 +1227,10 @@ pub struct CollaborativePolicySynthesizer {
     rng: DeterministicRng,
     proposal_counter: u32,
     known_elites: [Option<(SynthesizedAstGenome, f32)>; 4],
+    /// Per-cell MAP-Elites curiosity archive: `(genome, score_tps, mutation_visits)`.
+    curiosity_parents: [Vec<(SynthesizedAstGenome, f32, u32)>; 4],
+    cell_visits: [u32; 4],
+    cell_reward_ema: [f32; 4],
     observed_failures: Vec<FailedHypothesis>,
     tabu_archive: [Vec<[f32; 6]>; 4],
 }
@@ -1238,9 +1242,79 @@ impl CollaborativePolicySynthesizer {
             rng: DeterministicRng::new(seed),
             proposal_counter: 0,
             known_elites: [None, None, None, None],
+            curiosity_parents: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            cell_visits: [0; 4],
+            cell_reward_ema: [1.0, 1.0, 1.25, 1.15],
             observed_failures: Vec::new(),
             tabu_archive: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         }
+    }
+
+    fn select_curiosity_regime(&self, gen: u32) -> RegimeCell {
+        if gen <= 8 {
+            return RegimeCell::ALL[((gen as usize) - 1) % RegimeCell::ALL.len()];
+        }
+        let ln_t = ((gen as f32) + 1.0).ln();
+        let mut best_idx = 0usize;
+        let mut best_ucb = f32::NEG_INFINITY;
+        for c in 0..4 {
+            let n = (self.cell_visits[c] as f32) + 1.0;
+            let explore = 1.45 * (ln_t / n).sqrt();
+            let ucb = self.cell_reward_ema[c] + explore;
+            if ucb > best_ucb {
+                best_ucb = ucb;
+                best_idx = c;
+            }
+        }
+        RegimeCell::ALL[best_idx]
+    }
+
+    fn insert_curiosity_parent(&mut self, cell_idx: usize, g: SynthesizedAstGenome, tps: f32) {
+        let pool = &mut self.curiosity_parents[cell_idx];
+        // Avoid near-duplicate parents so the 4-entry pool preserves distinct niche basins.
+        let coords = Self::genome_coords(&g);
+        for (existing_g, existing_tps, _) in pool.iter_mut() {
+            let ec = Self::genome_coords(existing_g);
+            let d2: f32 = coords
+                .iter()
+                .zip(ec.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            if d2 < 0.015 {
+                if tps > *existing_tps {
+                    *existing_g = g;
+                    *existing_tps = tps;
+                }
+                return;
+            }
+        }
+        pool.push((g, tps, 0));
+        pool.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(core::cmp::Ordering::Equal)
+        });
+        if pool.len() > 4 {
+            pool.truncate(4);
+        }
+    }
+
+    fn pick_curiosity_parent(&mut self, cell_idx: usize) -> Option<SynthesizedAstGenome> {
+        let pool = &mut self.curiosity_parents[cell_idx];
+        if pool.is_empty() {
+            return None;
+        }
+        let mut best_i = 0usize;
+        let mut best_score = f32::NEG_INFINITY;
+        for (i, &(_, tps, visits)) in pool.iter().enumerate() {
+            let curiosity_bonus = 3.2 / (1.0 + (visits as f32)).sqrt();
+            let s = tps + curiosity_bonus;
+            if s > best_score {
+                best_score = s;
+                best_i = i;
+            }
+        }
+        pool[best_i].2 = pool[best_i].2.saturating_add(1);
+        Some(pool[best_i].0)
     }
 
     #[inline]
@@ -1312,10 +1386,9 @@ impl CollaborativePolicySynthesizer {
         self.proposal_counter += 1;
         let gen = self.proposal_counter;
 
-        // Round-robin regime selection when no explicit Forge bottleneck cell is pinned.
-        let target_cell = explicit_target
-            .unwrap_or_else(|| RegimeCell::ALL[((gen as usize) - 1) % RegimeCell::ALL.len()]);
+        let target_cell = explicit_target.unwrap_or_else(|| self.select_curiosity_regime(gen));
         let cell_idx = target_cell as usize;
+        self.cell_visits[cell_idx] = self.cell_visits[cell_idx].saturating_add(1);
 
         let neg_filter = NegativeConstraintFilter::from_failed_hypotheses(&self.observed_failures);
         let mut prev_tok = neg_filter.prompt_seed_token(target_cell, gen, self.seed);
@@ -1384,10 +1457,17 @@ impl CollaborativePolicySynthesizer {
         let local_eval = if canary_verdict.passed {
             match evaluate_local_anchor_guard(&program, target_cell, &canonical_inputs) {
                 Ok(ev) => {
+                    let prev_best = self.known_elites[cell_idx].map(|(_, b)| b).unwrap_or(20.0);
                     let should_update = match self.known_elites[cell_idx] {
                         None => true,
                         Some((_, best_tps)) => ev.effective_tokens_per_sec > best_tps,
                     };
+                    let rel_reward = (ev.effective_tokens_per_sec / prev_best.max(1.0)).clamp(0.4, 1.8);
+                    self.cell_reward_ema[cell_idx] =
+                        0.78 * self.cell_reward_ema[cell_idx] + 0.22 * rel_reward;
+                    if ev.effective_tokens_per_sec >= prev_best * 0.94 {
+                        self.insert_curiosity_parent(cell_idx, genome, ev.effective_tokens_per_sec);
+                    }
                     if should_update {
                         self.known_elites[cell_idx] = Some((genome, ev.effective_tokens_per_sec));
                     } else {
@@ -1424,7 +1504,7 @@ impl CollaborativePolicySynthesizer {
 
     fn decode_tokens_to_genome(
         &mut self,
-        _cell_idx: usize,
+        cell_idx: usize,
         tokens: &[u32],
         neg_filter: &NegativeConstraintFilter,
     ) -> SynthesizedAstGenome {
@@ -1435,6 +1515,36 @@ impl CollaborativePolicySynthesizer {
                 fallback_rng.next_f32()
             }
         };
+
+        // Curiosity-driven MAP-Elites parent mutation (68% exploitation around under-visited niche elites).
+        if self.rng.next_f32() < 0.68 {
+            if let Some(parent) = self.pick_curiosity_parent(cell_idx) {
+                let d0 = tok_unit(0, &mut self.rng) - 0.5;
+                let d1 = tok_unit(1, &mut self.rng) - 0.5;
+                let d2 = tok_unit(2, &mut self.rng) - 0.5;
+                let d3 = tok_unit(3, &mut self.rng) - 0.5;
+                let d4 = tok_unit(4, &mut self.rng) - 0.5;
+                let d5 = tok_unit(5, &mut self.rng) - 0.5;
+
+                let mut child = parent;
+                if d0.abs() > 0.34 {
+                    child.q_bits = if parent.q_bits < 5.0 { 6.0 } else { 4.0 };
+                }
+                child.error_beta = (parent.error_beta + 0.14 * d1).clamp(0.72, 0.975);
+                child.jitter_ratio_gate =
+                    (parent.jitter_ratio_gate + 0.10 * d2).clamp(0.08, 0.34);
+                child.calm_rtt_coeff = (parent.calm_rtt_coeff + 0.09 * d3).clamp(0.09, 0.34);
+                child.burst_rtt_coeff = (parent.burst_rtt_coeff + 0.10 * d4)
+                    .clamp(child.calm_rtt_coeff + 0.015, 0.42);
+                child.jit_coeff =
+                    (parent.jit_coeff + 0.18 * self.rng.next_signed_f32()).clamp(0.10, 0.72);
+                child.bdp_node_scale = (parent.bdp_node_scale + 0.012 * d5).clamp(0.007, 0.042);
+                child.rollback_threshold = (parent.rollback_threshold
+                    + 0.008 * self.rng.next_signed_f32())
+                .clamp(0.970, 0.986);
+                return child;
+            }
+        }
 
         // Enforce 0.965 Anchor Outlier Quantization Prior (masking out 2-bit outlier collapse and
         // wire-bloated 8-bit levels in favor of high-beta 4-bit/6-bit Pareto quantization).
