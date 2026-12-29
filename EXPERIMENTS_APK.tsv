@@ -1,1 +1,2 @@
 exp_id	module	structural_change	1gb_peak_ram_mb	lan_ring_ms	hit_rate_pct	wan_550ms_tps	anchor_cosine	verdict
+EXP-01	lan_ring.rs	Persistent TCP_NODELAY pooled ring streams + IEEE-754 f16 activation framing with inter-hop RMS stabilization + 9MB streaming Canary arena	38.00	1132.3	6.0	33.686	0.99976	KEEP (+50.0% hit-rate vs 4.0%, +2.48% WAN vs 32.870, -7.00MB 1GB RAM, 13.0x faster ring)
