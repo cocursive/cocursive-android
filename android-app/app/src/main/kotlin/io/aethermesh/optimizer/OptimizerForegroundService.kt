@@ -22,6 +22,17 @@ import java.util.concurrent.atomic.AtomicReference
 
 class OptimizerForegroundService : Service() {
 
+    data class StoredMinerCredentials(
+        val workerToken: String,
+        val accountHandle: String,
+        val deviceId: String,
+        val deviceLabel: String,
+        val cachedAccountBalanceMicro: Long,
+        val cachedDeviceEarnedMicro: Long
+    ) {
+        val isLinked: Boolean get() = workerToken.isNotBlank() && accountHandle.isNotBlank()
+    }
+
     data class TelemetrySnapshot(
         val serviceRunning: Boolean,
         val oledEnabled: Boolean,
@@ -38,6 +49,14 @@ class OptimizerForegroundService : Service() {
         val batteryPct: Int,
         val thermalState: String,
         val vaultSizeDecimalMb: Double,
+        val minerLinked: Boolean,
+        val accountHandle: String,
+        val deviceId: String,
+        val deviceLabel: String,
+        val accountBalanceMicro: Long,
+        val deviceEarnedMicro: Long,
+        val verifiedBatches: Long,
+        val lastRewardMintedMicro: Long,
         val lastRawJson: String,
         val tpsHistory: FloatArray,
         val tempHistory: FloatArray,
@@ -50,6 +69,7 @@ class OptimizerForegroundService : Service() {
         const val ACTION_START_RING = "io.aethermesh.optimizer.ACTION_START_RING"
         const val ACTION_STOP_RING = "io.aethermesh.optimizer.ACTION_STOP_RING"
         const val ACTION_UPDATE_OLED_MODE = "io.aethermesh.optimizer.ACTION_UPDATE_OLED_MODE"
+        const val ACTION_RELOAD_MINER_AUTH = "io.aethermesh.optimizer.ACTION_RELOAD_MINER_AUTH"
         const val ACTION_STATUS_BROADCAST = "io.aethermesh.optimizer.ACTION_STATUS_BROADCAST"
         const val ACTION_OLED_STATE_CHANGED = "io.aethermesh.optimizer.ACTION_OLED_STATE_CHANGED"
 
@@ -57,6 +77,15 @@ class OptimizerForegroundService : Service() {
         const val EXTRA_WEBHOOK_URL = "extra_webhook_url"
         const val EXTRA_FORCE_OLED_PANEL = "extra_force_oled_panel"
         const val EXTRA_STATUS_JSON = "extra_status_json"
+
+        private const val MINER_PREFS_NAME = "cocursive_miner_vault"
+        private const val KEY_WORKER_TOKEN = "worker_token"
+        private const val KEY_ACCOUNT_HANDLE = "account_handle"
+        private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_DEVICE_LABEL = "device_label"
+        private const val KEY_ACCOUNT_BALANCE_MICRO = "account_balance_micro"
+        private const val KEY_DEVICE_EARNED_MICRO = "device_earned_micro"
+        private const val KEY_SAVED_SERVER_URL = "saved_server_url"
 
         private const val RING_HISTORY_CAPACITY = 60
 
@@ -77,6 +106,15 @@ class OptimizerForegroundService : Service() {
         private var batteryPctVar: Int = 65
         private var thermalStateVar: String = "ActiveCompute"
         private var vaultDecimalMbVar: Double = 0.0
+
+        private var minerLinkedVar: Boolean = false
+        private var accountHandleVar: String = ""
+        private var deviceIdVar: String = ""
+        private var deviceLabelVar: String = ""
+        private var accountBalanceMicroVar: Long = 0L
+        private var deviceEarnedMicroVar: Long = 0L
+        private var verifiedBatchesVar: Long = 0L
+        private var lastRewardMintedMicroVar: Long = 0L
         private var lastRawJsonVar: String = ""
 
         private val tpsRing = FloatArray(RING_HISTORY_CAPACITY)
@@ -88,10 +126,170 @@ class OptimizerForegroundService : Service() {
 
         fun isOledEnabled(): Boolean = oledEnabledFlag.get()
 
+        fun defaultDeviceNodeId(): String =
+            "${Build.MODEL.replace(' ', '_')}_${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm"}"
+
         /**
-         * Updates the live OLED flag immediately and notifies `OptimizerForegroundService` (when active)
-         * and `MainActivity` (when `notifyUi == true`, e.g. on user tap-to-exit from black screen).
+         * Reads private `Context.MODE_PRIVATE` miner credentials without exposing `worker_token`
+         * to broadcasts or logcat.
          */
+        fun loadMinerCredentials(context: Context): StoredMinerCredentials {
+            val prefs = context.applicationContext.getSharedPreferences(
+                MINER_PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            val tok = prefs.getString(KEY_WORKER_TOKEN, "")?.trim().orEmpty()
+            val handle = prefs.getString(KEY_ACCOUNT_HANDLE, "")?.trim().orEmpty()
+            val devId = prefs.getString(KEY_DEVICE_ID, "")?.trim().orEmpty()
+            val label = prefs.getString(KEY_DEVICE_LABEL, "")?.trim().orEmpty()
+            val bal = prefs.getLong(KEY_ACCOUNT_BALANCE_MICRO, 0L)
+            val devEarned = prefs.getLong(KEY_DEVICE_EARNED_MICRO, 0L)
+
+            synchronized(telemetryLock) {
+                minerLinkedVar = tok.isNotEmpty() && handle.isNotEmpty()
+                if (minerLinkedVar) {
+                    accountHandleVar = handle
+                    deviceIdVar = devId
+                    deviceLabelVar = label
+                    if (accountBalanceMicroVar == 0L && bal > 0L) {
+                        accountBalanceMicroVar = bal
+                    }
+                    if (deviceEarnedMicroVar == 0L && devEarned > 0L) {
+                        deviceEarnedMicroVar = devEarned
+                    }
+                }
+            }
+
+            return StoredMinerCredentials(
+                workerToken = tok,
+                accountHandle = handle,
+                deviceId = devId,
+                deviceLabel = label,
+                cachedAccountBalanceMicro = bal,
+                cachedDeviceEarnedMicro = devEarned
+            )
+        }
+
+        fun loadSavedServerUrl(context: Context): String {
+            val prefs = context.applicationContext.getSharedPreferences(
+                MINER_PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            return prefs.getString(KEY_SAVED_SERVER_URL, "https://cocursive.com")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: "https://cocursive.com"
+        }
+
+        fun saveServerUrl(context: Context, url: String) {
+            val clean = url.trim().ifBlank { "https://cocursive.com" }
+            activeServerUrlRef.set(clean)
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SAVED_SERVER_URL, clean)
+                .apply()
+        }
+
+        /**
+         * Persists newly claimed `ccw_...` miner credentials into `Context.MODE_PRIVATE` storage
+         * and hot-reloads the running service if active.
+         */
+        fun saveClaimedMinerCredentials(
+            context: Context,
+            workerToken: String,
+            accountHandle: String,
+            deviceId: String,
+            deviceLabel: String
+        ) {
+            val cleanTok = workerToken.trim()
+            val cleanHandle = accountHandle.trim()
+            val cleanDev = deviceId.trim()
+            val cleanLabel = deviceLabel.trim()
+
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_WORKER_TOKEN, cleanTok)
+                .putString(KEY_ACCOUNT_HANDLE, cleanHandle)
+                .putString(KEY_DEVICE_ID, cleanDev)
+                .putString(KEY_DEVICE_LABEL, cleanLabel)
+                .apply()
+
+            synchronized(telemetryLock) {
+                minerLinkedVar = cleanTok.isNotEmpty() && cleanHandle.isNotEmpty()
+                accountHandleVar = cleanHandle
+                deviceIdVar = cleanDev
+                deviceLabelVar = cleanLabel
+            }
+
+            if (serviceRunningFlag.get()) {
+                val svcIntent = Intent(context, OptimizerForegroundService::class.java).apply {
+                    action = ACTION_RELOAD_MINER_AUTH
+                }
+                runCatching { context.startService(svcIntent) }
+            } else if (NativeBridge.isNativeLoaded()) {
+                runCatching { NativeBridge.nativeSetWorkerToken(cleanTok, cleanHandle, cleanDev) }
+            }
+        }
+
+        fun persistCachedMinerBalances(
+            context: Context,
+            accountBalanceMicro: Long,
+            deviceEarnedMicro: Long,
+            verifiedBatches: Long,
+            promotionsWon: Long
+        ) {
+            synchronized(telemetryLock) {
+                accountBalanceMicroVar = accountBalanceMicro
+                deviceEarnedMicroVar = deviceEarnedMicro
+                if (verifiedBatches > 0L) verifiedBatchesVar = verifiedBatches
+                if (promotionsWon > promotionsVar) promotionsVar = promotionsWon
+            }
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_ACCOUNT_BALANCE_MICRO, accountBalanceMicro)
+                .putLong(KEY_DEVICE_EARNED_MICRO, deviceEarnedMicro)
+                .apply()
+        }
+
+        /**
+         * Clears stored `ccw_...` miner credentials and switches the running node back to anonymous mode.
+         */
+        fun clearMinerCredentials(context: Context) {
+            context.applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(KEY_WORKER_TOKEN)
+                .remove(KEY_ACCOUNT_HANDLE)
+                .remove(KEY_DEVICE_ID)
+                .remove(KEY_DEVICE_LABEL)
+                .putLong(KEY_ACCOUNT_BALANCE_MICRO, 0L)
+                .putLong(KEY_DEVICE_EARNED_MICRO, 0L)
+                .apply()
+
+            synchronized(telemetryLock) {
+                minerLinkedVar = false
+                accountHandleVar = ""
+                deviceIdVar = ""
+                deviceLabelVar = ""
+                accountBalanceMicroVar = 0L
+                deviceEarnedMicroVar = 0L
+                verifiedBatchesVar = 0L
+                lastRewardMintedMicroVar = 0L
+            }
+
+            if (serviceRunningFlag.get()) {
+                val svcIntent = Intent(context, OptimizerForegroundService::class.java).apply {
+                    action = ACTION_RELOAD_MINER_AUTH
+                }
+                runCatching { context.startService(svcIntent) }
+            } else if (NativeBridge.isNativeLoaded()) {
+                runCatching { NativeBridge.nativeSetWorkerToken("", "", "") }
+            }
+        }
+
         fun setOledEnabledFromUi(context: Context, enabled: Boolean, notifyUi: Boolean) {
             oledEnabledFlag.set(enabled)
             if (notifyUi) {
@@ -138,6 +336,14 @@ class OptimizerForegroundService : Service() {
                 batteryPct = batteryPctVar,
                 thermalState = thermalStateVar,
                 vaultSizeDecimalMb = vaultDecimalMbVar,
+                minerLinked = minerLinkedVar,
+                accountHandle = accountHandleVar,
+                deviceId = deviceIdVar,
+                deviceLabel = deviceLabelVar,
+                accountBalanceMicro = accountBalanceMicroVar,
+                deviceEarnedMicro = deviceEarnedMicroVar,
+                verifiedBatches = verifiedBatchesVar,
+                lastRewardMintedMicro = lastRewardMintedMicroVar,
                 lastRawJson = lastRawJsonVar,
                 tpsHistory = orderedTps,
                 tempHistory = orderedTemp,
@@ -167,6 +373,7 @@ class OptimizerForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        loadMinerCredentials(this)
         createNotificationChannel()
     }
 
@@ -187,6 +394,26 @@ class OptimizerForegroundService : Service() {
                 syncBlackOledKeepAlive(wantOled && running.get() && lastAllowCompute.get())
                 return if (running.get()) START_STICKY else START_NOT_STICKY
             }
+            ACTION_RELOAD_MINER_AUTH -> {
+                val creds = loadMinerCredentials(this)
+                if (NativeBridge.isNativeLoaded()) {
+                    val authJson = NativeBridge.nativeSetWorkerToken(
+                        creds.workerToken,
+                        creds.accountHandle,
+                        creds.deviceId
+                    )
+                    ingestAndBroadcastJson(authJson, pushGraphPoint = false)
+                    if (creds.isLinked) {
+                        val targetUrl = activeServerUrlRef.get()
+                        Thread({
+                            val statusJson =
+                                NativeBridge.nativeFetchWorkerStatus(targetUrl, creds.workerToken)
+                            ingestAndBroadcastJson(statusJson, pushGraphPoint = false)
+                        }, "cocursive-miner-status-sync").start()
+                    }
+                }
+                return if (running.get()) START_STICKY else START_NOT_STICKY
+            }
         }
 
         val serverUrl = intent?.getStringExtra(EXTRA_SERVER_URL)
@@ -201,7 +428,7 @@ class OptimizerForegroundService : Service() {
             oledEnabledFlag.get()
         }
 
-        activeServerUrlRef.set(serverUrl)
+        saveServerUrl(this, serverUrl)
         oledEnabledFlag.set(oledRequested)
 
         promoteToSpecialUseForeground("Connecting to $serverUrl & LAN Optimizer Ring...")
@@ -214,8 +441,13 @@ class OptimizerForegroundService : Service() {
             }
             startOptimizerLoop(serverUrl, webhookUrl, oledRequested, startId)
         } else {
-            // Service is already running: hot-update serverUrl & OLED toggle without restarting!
             if (NativeBridge.isNativeLoaded()) {
+                val creds = loadMinerCredentials(this)
+                NativeBridge.nativeSetWorkerToken(
+                    creds.workerToken,
+                    creds.accountHandle,
+                    creds.deviceId
+                )
                 val upd = NativeBridge.nativeUpdateRuntimeConfig(serverUrl, oledRequested)
                 ingestAndBroadcastJson(upd, pushGraphPoint = false)
             }
@@ -224,12 +456,10 @@ class OptimizerForegroundService : Service() {
         return START_STICKY
     }
 
-    // Android 14 (API 34) graceful FGS timeout hook.
     override fun onTimeout(startId: Int) {
         gracefulCheckpointAndStop(startId)
     }
 
-    // Android 15/16+ (API 35+) typed FGS timeout hook ensuring zero uncheckpointed crashes.
     override fun onTimeout(startId: Int, fgsType: Int) {
         gracefulCheckpointAndStop(startId)
     }
@@ -250,7 +480,8 @@ class OptimizerForegroundService : Service() {
     ) {
         val socName = detectSocIdentifier()
         val vaultDir = File(filesDir, "gguf_flash_vault").absolutePath
-        val nodeId = "${Build.MODEL.replace(' ', '_')}_${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm"}"
+        val nodeId = defaultDeviceNodeId()
+        val creds = loadMinerCredentials(this)
 
         workerThread = Thread({
             if (NativeBridge.isNativeLoaded()) {
@@ -265,9 +496,22 @@ class OptimizerForegroundService : Service() {
                     } else {
                         put("smart_plug_webhook_url", JSONObject.NULL)
                     }
+                    if (creds.isLinked) {
+                        put("worker_token", creds.workerToken)
+                        put("account_handle", creds.accountHandle)
+                        put("device_id", creds.deviceId)
+                    }
                 }
                 val initStatus = NativeBridge.nativeInitRingNode(initCfg.toString())
                 ingestAndBroadcastJson(initStatus, pushGraphPoint = false)
+
+                if (creds.isLinked) {
+                    val statusJson = NativeBridge.nativeFetchWorkerStatus(
+                        initialServerUrl,
+                        creds.workerToken
+                    )
+                    ingestAndBroadcastJson(statusJson, pushGraphPoint = false)
+                }
             }
 
             while (running.get()) {
@@ -293,7 +537,7 @@ class OptimizerForegroundService : Service() {
                     }
                 }
 
-                // Keep BlackOledKeepAliveActivity steadily open across batch & sleep ticks (ZERO 2.5s flicker!).
+                // Keep BlackOledKeepAliveActivity steadily open across batch & sleep ticks (zero flicker).
                 syncBlackOledKeepAlive(oledEnabledFlag.get() && allowCompute && running.get())
 
                 if (allowCompute && NativeBridge.isNativeLoaded()) {
@@ -305,8 +549,13 @@ class OptimizerForegroundService : Service() {
                     val stepResult = NativeBridge.nativeRunForgeOptimizationStep()
                     ingestAndBroadcastJson(stepResult, pushGraphPoint = true)
                     val snap = readSnapshot()
+                    val tokenClause = if (snap.minerLinked) {
+                        " • ${NativeBridge.formatComputeTokens(snap.accountBalanceMicro)}"
+                    } else {
+                        ""
+                    }
                     updateNotificationText(
-                        "Step ${snap.steps} • ${"%.1f".format(snap.latestTps)} TPS • ${"%.1f".format(tempC)}°C ($pct%) • ${snap.forgeLinkState}"
+                        "Step ${snap.steps}$tokenClause • ${"%.1f".format(snap.latestTps)} TPS • ${"%.1f".format(tempC)}°C ($pct%)"
                     )
                 } else {
                     val pausePayload = JSONObject().apply {
@@ -321,7 +570,6 @@ class OptimizerForegroundService : Service() {
                     updateNotificationText("Thermal Cooldown @ ${"%.1f".format(tempC)}°C (resumes <= 34.0°C)")
                 }
 
-                // Re-verify OLED state right after step in case user toggled while JNI step was executing.
                 syncBlackOledKeepAlive(oledEnabledFlag.get() && lastAllowCompute.get() && running.get())
 
                 try {
@@ -337,8 +585,21 @@ class OptimizerForegroundService : Service() {
 
     private fun ingestAndBroadcastJson(rawJson: String, pushGraphPoint: Boolean) {
         val parsed = runCatching { JSONObject(rawJson) }.getOrNull()
+        var persistBalances = false
+        var balToSave = 0L
+        var devEarnedToSave = 0L
+
+        // Scrub any accidental worker_token field before storing or broadcasting debug JSON!
+        if (parsed != null && parsed.has("worker_token")) {
+            val rawTok = parsed.optString("worker_token", "")
+            parsed.remove("worker_token")
+            parsed.put("worker_token_masked", NativeBridge.maskWorkerToken(rawTok))
+        }
+
+        val sanitizedRaw = parsed?.toString() ?: rawJson
+
         synchronized(telemetryLock) {
-            lastRawJsonVar = rawJson
+            lastRawJsonVar = sanitizedRaw
             if (parsed != null) {
                 parsed.optString("server_url", "").takeIf { it.isNotBlank() }?.let {
                     activeServerUrlRef.set(it)
@@ -356,6 +617,10 @@ class OptimizerForegroundService : Service() {
                 }
                 if (parsed.has("promotions_submitted")) {
                     promotionsVar = parsed.optLong("promotions_submitted", promotionsVar)
+                }
+                if (parsed.has("promotions_won")) {
+                    val won = parsed.optLong("promotions_won", promotionsVar)
+                    if (won > promotionsVar) promotionsVar = won
                 }
                 if (parsed.has("canary_passed")) {
                     canaryPassedVar = parsed.optBoolean("canary_passed", canaryPassedVar)
@@ -387,13 +652,60 @@ class OptimizerForegroundService : Service() {
                 if (parsed.has("vault_size_mb") && !parsed.isNull("vault_size_mb")) {
                     vaultDecimalMbVar = parsed.optDouble("vault_size_mb", vaultDecimalMbVar)
                 }
+
+                // Miner ledger telemetry fields
+                if (parsed.has("miner_linked")) {
+                    minerLinkedVar = parsed.optBoolean("miner_linked", minerLinkedVar)
+                }
+                if (parsed.has("account_handle") && !parsed.isNull("account_handle")) {
+                    parsed.optString("account_handle", "").takeIf { it.isNotBlank() }?.let {
+                        accountHandleVar = it
+                    }
+                }
+                if (parsed.has("device_id") && !parsed.isNull("device_id")) {
+                    parsed.optString("device_id", "").takeIf { it.isNotBlank() }?.let {
+                        deviceIdVar = it
+                    }
+                }
+                if (parsed.has("device_label") && !parsed.isNull("device_label")) {
+                    parsed.optString("device_label", "").takeIf { it.isNotBlank() }?.let {
+                        deviceLabelVar = it
+                    }
+                }
+                if (parsed.has("account_balance_micro") && !parsed.isNull("account_balance_micro")) {
+                    accountBalanceMicroVar =
+                        parsed.optLong("account_balance_micro", accountBalanceMicroVar)
+                    persistBalances = minerLinkedVar
+                }
+                if (parsed.has("device_earned_micro") && !parsed.isNull("device_earned_micro")) {
+                    deviceEarnedMicroVar =
+                        parsed.optLong("device_earned_micro", deviceEarnedMicroVar)
+                    persistBalances = minerLinkedVar
+                }
+                if (parsed.has("verified_batches") && !parsed.isNull("verified_batches")) {
+                    verifiedBatchesVar = parsed.optLong("verified_batches", verifiedBatchesVar)
+                }
+                if (parsed.has("reward_minted_micro") && !parsed.isNull("reward_minted_micro")) {
+                    lastRewardMintedMicroVar =
+                        parsed.optLong("reward_minted_micro", lastRewardMintedMicroVar)
+                }
+                balToSave = accountBalanceMicroVar
+                devEarnedToSave = deviceEarnedMicroVar
             }
             if (pushGraphPoint) {
                 recordHistoryTickLocked(latestTpsVar, batteryTempCVar)
             }
         }
 
-        // Enrich broadcast envelope with current battery & thermal fields for live listeners.
+        if (persistBalances) {
+            applicationContext
+                .getSharedPreferences(MINER_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_ACCOUNT_BALANCE_MICRO, balToSave)
+                .putLong(KEY_DEVICE_EARNED_MICRO, devEarnedToSave)
+                .apply()
+        }
+
         val outbound = if (parsed != null) {
             synchronized(telemetryLock) {
                 parsed.put("battery_temp_c", (batteryTempCVar * 10.0f).toInt() / 10.0)
@@ -403,7 +715,7 @@ class OptimizerForegroundService : Service() {
             }
             parsed.toString()
         } else {
-            rawJson
+            sanitizedRaw
         }
         broadcastStatus(outbound)
     }

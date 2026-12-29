@@ -6,6 +6,7 @@ use crate::evolutionary_dsl::{
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
@@ -13,6 +14,10 @@ use std::time::Duration;
 
 /// Default WAN-resilient socket connect/read/write timeout (8,000 ms).
 pub const DEFAULT_FORGE_TIMEOUT_MS: u64 = 8_000;
+/// CoCursive Compute Token symbol (`Ŧ`, Unicode U+0166).
+pub const COMPUTE_TOKEN_SYMBOL: &str = "\u{0166}";
+/// Micro-token fixed-point denominator (`1 Ŧ = 1_000_000` micro-tokens).
+pub const MICRO_TOKENS_PER_UNIT: u64 = 1_000_000;
 
 fn default_min_cosine() -> f32 {
     IMMUTABLE_ANCHOR_MIN_COSINE
@@ -22,8 +27,104 @@ fn default_max_vm_steps() -> usize {
     MAX_VM_STEPS
 }
 
+fn default_token_symbol() -> String {
+    COMPUTE_TOKEN_SYMBOL.to_string()
+}
+
+/// Masks a sensitive `ccw_...` worker bearer token for safe debug/UI logging (`ccw_****...`).
+/// Never returns the raw secret token.
+pub fn mask_worker_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if trimmed.starts_with("ccw_") {
+        if chars.len() > 8 {
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("ccw_****{tail}")
+        } else {
+            "ccw_****".to_string()
+        }
+    } else if chars.len() > 6 {
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[chars.len() - 2..].iter().collect();
+        format!("{head}****{tail}")
+    } else {
+        "****".to_string()
+    }
+}
+
+fn sanitize_bearer_token(raw: Option<String>) -> Option<String> {
+    let t = raw?;
+    let clean: String = t
+        .trim()
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Request payload for `POST /api/miner/pair/claim`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinerPairClaimRequest {
+    pub pairing_code: String,
+    pub device_name: String,
+    pub platform: String,
+}
+
+/// Response payload from `POST /api/miner/pair/claim` (`200 OK`).
+/// Custom `Debug` masks `worker_token` to prevent accidental plaintext log leakage.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct MinerPairClaimResponse {
+    pub worker_token: String,
+    pub account_handle: String,
+    pub device_id: String,
+    #[serde(default, alias = "device_label")]
+    pub label: String,
+    #[serde(flatten)]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
+impl fmt::Debug for MinerPairClaimResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MinerPairClaimResponse")
+            .field("worker_token", &mask_worker_token(&self.worker_token))
+            .field("account_handle", &self.account_handle)
+            .field("device_id", &self.device_id)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+/// Response payload from `GET /api/miner/worker/status` (`200 OK`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MinerWorkerStatus {
+    pub account_handle: String,
+    pub device_id: String,
+    #[serde(default, alias = "label")]
+    pub device_label: String,
+    #[serde(default)]
+    pub account_balance_micro: u64,
+    #[serde(default)]
+    pub device_earned_micro: u64,
+    #[serde(default)]
+    pub verified_batches: u64,
+    #[serde(default)]
+    pub promotions_won: u64,
+    #[serde(default = "default_token_symbol")]
+    pub display_symbol: String,
+    #[serde(flatten)]
+    pub extra_fields: BTreeMap<String, serde_json::Value>,
+}
+
 /// Flexible wire schema for `GET /api/apk-forge/job` matching `aethermesh-chrono` while
-/// supporting `weakest_regime` / `failed_hypotheses` aliases and inspectable raw JSON fields.
+/// supporting `weakest_regime` / `failed_hypotheses` aliases, Proof-of-Useful-Compute
+/// `job_id` + `job_nonce` challenges, and inspectable raw JSON fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApkForgeJob {
     #[serde(alias = "weakest_regime", alias = "target_regime", alias = "regime")]
@@ -37,6 +138,10 @@ pub struct ApkForgeJob {
     pub max_vm_steps: usize,
     #[serde(alias = "failed_hypotheses", default)]
     pub recent_failed_hypotheses: Vec<FailedHypothesis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_nonce: Option<String>,
     #[serde(flatten)]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
@@ -46,13 +151,20 @@ fn default_telemetry_fallback() -> PolicyInputs {
 }
 
 /// Outbound request body for `POST /api/apk-forge/submit`.
+/// Echoes `job_id` and `job_nonce` when issued by `GET /api/apk-forge/job` while omitting
+/// them when `None` for 100% backward compatibility with legacy servers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApkForgeSubmitRequest {
     pub target_cell: RegimeCell,
     pub candidate: PolicyProgram,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_nonce: Option<String>,
 }
 
-/// Inbound response body from `POST /api/apk-forge/submit`.
+/// Inbound response body from `POST /api/apk-forge/submit`, including optional CoCursive
+/// Compute Token (`Ŧ`) micro-token reward and updated account balance fields.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApkForgeSubmitResult {
     pub promoted: bool,
@@ -62,6 +174,12 @@ pub struct ApkForgeSubmitResult {
     pub reject_reason: Option<AnchorRejectReason>,
     #[serde(default)]
     pub incumbent_tps: f32,
+    #[serde(default)]
+    pub reward_minted_micro: Option<u64>,
+    #[serde(default)]
+    pub account_balance_micro: Option<u64>,
+    #[serde(default)]
+    pub device_earned_micro: Option<u64>,
     #[serde(flatten)]
     pub extra_fields: BTreeMap<String, serde_json::Value>,
 }
@@ -258,12 +376,31 @@ pub fn parse_forge_endpoint(
     })
 }
 
-/// Native HTTPS (`rustls` + `webpki-roots`) and HTTP/1.1 Forge client for Android NDK & CLI nodes.
-#[derive(Clone, Debug)]
+/// Native HTTPS (`rustls` + `webpki-roots`) and HTTP/1.1 Forge & Miner Ledger client.
+#[derive(Clone)]
 pub struct ForgeHttpClient {
     base_url: String,
     timeout: Duration,
     negotiated_schema: NegotiatedForgeSchema,
+    worker_token: Option<String>,
+    last_job_id: Option<String>,
+    last_job_nonce: Option<String>,
+}
+
+impl fmt::Debug for ForgeHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let masked = self
+            .worker_token
+            .as_deref()
+            .map(mask_worker_token);
+        f.debug_struct("ForgeHttpClient")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("negotiated_schema", &self.negotiated_schema)
+            .field("worker_token_masked", &masked)
+            .field("last_job_id", &self.last_job_id)
+            .finish()
+    }
 }
 
 impl ForgeHttpClient {
@@ -274,7 +411,27 @@ impl ForgeHttpClient {
             base_url: url,
             timeout: Duration::from_millis(DEFAULT_FORGE_TIMEOUT_MS),
             negotiated_schema: NegotiatedForgeSchema::ChronoCanonical,
+            worker_token: None,
+            last_job_id: None,
+            last_job_nonce: None,
         }
+    }
+
+    pub fn with_worker_token(mut self, worker_token: Option<String>) -> Self {
+        self.worker_token = sanitize_bearer_token(worker_token);
+        self
+    }
+
+    pub fn set_worker_token(&mut self, worker_token: Option<String>) {
+        self.worker_token = sanitize_bearer_token(worker_token);
+    }
+
+    pub fn has_worker_token(&self) -> bool {
+        self.worker_token.is_some()
+    }
+
+    pub fn masked_worker_token(&self) -> Option<String> {
+        self.worker_token.as_deref().map(mask_worker_token)
     }
 
     pub fn base_url(&self) -> &str {
@@ -289,10 +446,60 @@ impl ForgeHttpClient {
         self.negotiated_schema
     }
 
-    /// Pulls the current bottleneck regime job from `GET /api/apk-forge/job` and automatically
-    /// negotiates wire field conventions from the raw JSON payload.
+    /// Claims a 6-character user pairing code via `POST /api/miner/pair/claim`, returning the
+    /// issued `ccw_...` worker token, `cc1_...` account handle, and `dev_...` device ID.
+    pub fn claim_pairing_code(
+        &self,
+        pairing_code: &str,
+        device_name: &str,
+        platform: &str,
+    ) -> Result<MinerPairClaimResponse, String> {
+        let clean_code = pairing_code.trim().to_ascii_uppercase();
+        if clean_code.is_empty() {
+            return Err("pairing_code cannot be empty".to_string());
+        }
+        let req_payload = MinerPairClaimRequest {
+            pairing_code: clean_code,
+            device_name: device_name.trim().to_string(),
+            platform: platform.trim().to_string(),
+        };
+        let body_json = serde_json::to_string(&req_payload)
+            .map_err(|e| format!("serialize pair claim error: {e}"))?;
+
+        let (status, resp_body) =
+            self.raw_request("POST", "/api/miner/pair/claim", Some(&body_json), false)?;
+        if status != 200 {
+            return Err(format!(
+                "POST /api/miner/pair/claim returned HTTP {status}: {resp_body}"
+            ));
+        }
+
+        serde_json::from_str(&resp_body)
+            .map_err(|e| format!("decode /api/miner/pair/claim response failed: {e}"))
+    }
+
+    /// Fetches live CoCursive Compute Token (`Ŧ`) account & per-device balance via
+    /// `GET /api/miner/worker/status` authenticated with `Authorization: Bearer <worker_token>`.
+    pub fn fetch_worker_status(&self) -> Result<MinerWorkerStatus, String> {
+        if self.worker_token.is_none() {
+            return Err("worker_token is required for GET /api/miner/worker/status".to_string());
+        }
+        let (status, resp_body) =
+            self.raw_request("GET", "/api/miner/worker/status", None, true)?;
+        if status != 200 {
+            return Err(format!(
+                "GET /api/miner/worker/status returned HTTP {status}: {resp_body}"
+            ));
+        }
+
+        serde_json::from_str(&resp_body)
+            .map_err(|e| format!("decode /api/miner/worker/status response failed: {e}"))
+    }
+
+    /// Pulls the current bottleneck regime job from `GET /api/apk-forge/job`, preserving any
+    /// additive Proof-of-Useful-Compute `job_id` and `job_nonce` fields for subsequent submission.
     pub fn fetch_job(&mut self) -> Result<ApkForgeJob, String> {
-        let (status, body) = self.raw_request("GET", "/api/apk-forge/job", None)?;
+        let (status, body) = self.raw_request("GET", "/api/apk-forge/job", None, true)?;
         if status != 200 {
             return Err(format!(
                 "GET /api/apk-forge/job returned HTTP {status}: {body}"
@@ -312,32 +519,71 @@ impl ForgeHttpClient {
         if job.extra_fields.contains_key("use_elite_telemetry") {
             job.telemetry = job.current_elite.telemetry;
         }
+
+        self.last_job_id = job.job_id.clone();
+        self.last_job_nonce = job.job_nonce.clone();
         Ok(job)
     }
 
-    /// Submits a locally Canary-verified & Anchor-verified winning `PolicyProgram` to
-    /// `POST /api/apk-forge/submit`.
+    /// Submits a locally Canary-verified & Anchor-verified `PolicyProgram` to
+    /// `POST /api/apk-forge/submit`, automatically echoing the latest `job_id` and `job_nonce`
+    /// received from `fetch_job` when present.
     pub fn submit_winning_policy(
         &self,
         target_cell: RegimeCell,
         candidate: &PolicyProgram,
     ) -> Result<ApkForgeSubmitResult, String> {
+        self.submit_policy_with_challenge(
+            target_cell,
+            candidate,
+            self.last_job_id.clone(),
+            self.last_job_nonce.clone(),
+        )
+    }
+
+    /// Submits a locally verified `PolicyProgram` to `POST /api/apk-forge/submit` with explicit
+    /// optional Proof-of-Useful-Compute `job_id` and `job_nonce` challenge fields.
+    pub fn submit_policy_with_challenge(
+        &self,
+        target_cell: RegimeCell,
+        candidate: &PolicyProgram,
+        job_id: Option<String>,
+        job_nonce: Option<String>,
+    ) -> Result<ApkForgeSubmitResult, String> {
         let payload_json = match self.negotiated_schema {
             NegotiatedForgeSchema::ChronoCanonical => serde_json::to_string(&ApkForgeSubmitRequest {
                 target_cell,
                 candidate: candidate.clone(),
+                job_id,
+                job_nonce,
             })
             .map_err(|e| format!("serialize submit request error: {e}"))?,
-            NegotiatedForgeSchema::RegimeAliased => serde_json::json!({
-                "target_cell": target_cell,
-                "target_regime": target_cell,
-                "candidate": candidate,
-            })
-            .to_string(),
+            NegotiatedForgeSchema::RegimeAliased => {
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "target_cell".to_string(),
+                    serde_json::to_value(target_cell).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "target_regime".to_string(),
+                    serde_json::to_value(target_cell).unwrap_or(serde_json::Value::Null),
+                );
+                obj.insert(
+                    "candidate".to_string(),
+                    serde_json::to_value(candidate).unwrap_or(serde_json::Value::Null),
+                );
+                if let Some(jid) = job_id {
+                    obj.insert("job_id".to_string(), serde_json::Value::String(jid));
+                }
+                if let Some(jnonce) = job_nonce {
+                    obj.insert("job_nonce".to_string(), serde_json::Value::String(jnonce));
+                }
+                serde_json::Value::Object(obj).to_string()
+            }
         };
 
         let (status, body) =
-            self.raw_request("POST", "/api/apk-forge/submit", Some(&payload_json))?;
+            self.raw_request("POST", "/api/apk-forge/submit", Some(&payload_json), true)?;
         if status != 200 {
             return Err(format!(
                 "POST /api/apk-forge/submit returned HTTP {status}: {body}"
@@ -379,17 +625,27 @@ impl ForgeHttpClient {
         method: &str,
         path: &str,
         json_body: Option<&str>,
+        include_auth: bool,
     ) -> Result<(u16, String), String> {
         let ep = parse_forge_endpoint(&self.base_url, path)?;
+        let auth_header_line = if include_auth {
+            match self.worker_token.as_deref() {
+                Some(tok) => format!("Authorization: Bearer {tok}\r\n"),
+                None => String::new(),
+            }
+        } else {
+            String::new()
+        };
+
         let req = match json_body {
             Some(body) => format!(
-                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.3.0\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.0\r\n{auth_header_line}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 ep.full_path,
                 ep.host_header,
                 body.len()
             ),
             None => format!(
-                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.3.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.0\r\n{auth_header_line}Accept: application/json\r\nConnection: close\r\n\r\n",
                 ep.full_path,
                 ep.host_header
             ),
@@ -439,7 +695,6 @@ fn exchange_http11_over_stream<S: Read + Write>(
                     && header_end_idx.is_some()
                     && expected_content_len.is_none() =>
             {
-                // Some TLS servers close the TCP socket after sending response payload without close_notify.
                 break;
             }
             Err(e) => return Err(format!("HTTP read failed: {e}")),

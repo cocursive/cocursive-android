@@ -10,8 +10,8 @@ mod tests {
         IMMUTABLE_ANCHOR_MIN_COSINE, RING_BENCHMARK_SEED,
     };
     use crate::forge_client::{
-        normalize_forge_base_url, parse_forge_endpoint, ForgeHttpClient, NegotiatedForgeSchema,
-        DEFAULT_FORGE_TIMEOUT_MS,
+        mask_worker_token, normalize_forge_base_url, parse_forge_endpoint, ForgeHttpClient,
+        NegotiatedForgeSchema, COMPUTE_TOKEN_SYMBOL, DEFAULT_FORGE_TIMEOUT_MS,
     };
     use apk_mmap_coder::lan_ring::{CollaborativeLanRing, VirtualPhoneNode};
     use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
@@ -216,6 +216,217 @@ mod tests {
             .expect("http:8080");
         assert_eq!(ep_http_custom.port, 8080);
         assert_eq!(ep_http_custom.host_header, "192.168.1.100:8080");
+    }
+
+    #[test]
+    fn miner_pairing_bearer_auth_job_nonce_roundtrip_and_token_masking() {
+        // 1. Verify token masking never leaks raw ccw_... secret
+        let raw_secret = "ccw_9f8e7d6c5b4a3210secret99";
+        let masked = mask_worker_token(raw_secret);
+        assert_eq!(masked, "ccw_****et99");
+        assert!(!masked.contains("9f8e7d6c"));
+
+        let authed_client_dbg = format!(
+            "{:?}",
+            ForgeHttpClient::new("https://cocursive.com")
+                .with_worker_token(Some(raw_secret.to_string()))
+        );
+        assert!(authed_client_dbg.contains("ccw_****et99"));
+        assert!(!authed_client_dbg.contains(raw_secret));
+
+        // 2. Mock server verifying:
+        //    a) POST /api/miner/pair/claim
+        //    b) GET /api/miner/worker/status with Authorization: Bearer
+        //    c) GET /api/apk-forge/job with Authorization: Bearer + job_id & job_nonce
+        //    d) POST /api/apk-forge/submit echoing job_id & job_nonce + returning reward_minted_micro
+        //    e) Legacy backward-compat submit without job_id/job_nonce when server omits them
+        let g0 = PolicyProgram::baseline_g0();
+        let telem = RegimeCell::TranscontinentalMobile.canonical_inputs();
+        let eval =
+            evaluate_local_anchor_guard(&g0, RegimeCell::TranscontinentalMobile, &telem)
+                .expect("eval G0");
+        let elite = CellEliteEntry {
+            cell: RegimeCell::TranscontinentalMobile,
+            telemetry: telem,
+            program: g0.clone(),
+            active_outputs: eval.outputs,
+            anchor_cosine: eval.anchor_cosine,
+            effective_tokens_per_sec: eval.effective_tokens_per_sec,
+            vm_steps: eval.vm_steps,
+            promotions_count: 1,
+            samples_ingested: 8,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind miner mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let secret_expected = raw_secret.to_string();
+        let eval_clone = eval.clone();
+        let elite_clone = elite.clone();
+
+        let server_thread = std::thread::spawn(move || {
+            let reply_json = |mut sock: std::net::TcpStream, body: String| {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).expect("write HTTP 200");
+                drop(sock);
+            };
+
+            // (a) POST /api/miner/pair/claim
+            let (mut s1, _) = listener.accept().expect("accept pair claim");
+            let mut buf = [0u8; 4096];
+            let n1 = s1.read(&mut buf).expect("read pair claim");
+            let req1 = String::from_utf8_lossy(&buf[..n1]).into_owned();
+            assert!(req1.contains("POST /api/miner/pair/claim HTTP/1.1"));
+            assert!(req1.contains("\"pairing_code\":\"K9P-4X2\""));
+            assert!(req1.contains("\"platform\":\"ANDROID-NDK\""));
+            reply_json(
+                s1,
+                serde_json::json!({
+                    "worker_token": secret_expected,
+                    "account_handle": "cc1_alex_ro",
+                    "device_id": "dev_pixel_01",
+                    "label": "Pixel Drawer Node"
+                })
+                .to_string(),
+            );
+
+            // (b) GET /api/miner/worker/status
+            let (mut s2, _) = listener.accept().expect("accept worker status");
+            let n2 = s2.read(&mut buf).expect("read worker status");
+            let req2 = String::from_utf8_lossy(&buf[..n2]).into_owned();
+            assert!(req2.contains("GET /api/miner/worker/status HTTP/1.1"));
+            assert!(req2.contains(&format!("Authorization: Bearer {secret_expected}")));
+            reply_json(
+                s2,
+                serde_json::json!({
+                    "account_handle": "cc1_alex_ro",
+                    "device_id": "dev_pixel_01",
+                    "device_label": "Pixel Drawer Node",
+                    "account_balance_micro": 12_500_000u64,
+                    "device_earned_micro": 4_200_000u64,
+                    "verified_batches": 84u64,
+                    "promotions_won": 2u64,
+                    "display_symbol": COMPUTE_TOKEN_SYMBOL
+                })
+                .to_string(),
+            );
+
+            // (c) GET /api/apk-forge/job returning job_id + job_nonce
+            let (mut s3, _) = listener.accept().expect("accept forge job");
+            let n3 = s3.read(&mut buf).expect("read forge job");
+            let req3 = String::from_utf8_lossy(&buf[..n3]).into_owned();
+            assert!(req3.contains(&format!("Authorization: Bearer {secret_expected}")));
+            reply_json(
+                s3,
+                serde_json::json!({
+                    "weakest_cell": "TranscontinentalMobile",
+                    "telemetry": telem,
+                    "current_elite": elite_clone,
+                    "immutable_anchor_min_cosine": 0.965,
+                    "max_vm_steps": 150,
+                    "recent_failed_hypotheses": [],
+                    "job_id": "job_2026_991",
+                    "job_nonce": "nonce_pouc_abc123"
+                })
+                .to_string(),
+            );
+
+            // (d) POST /api/apk-forge/submit echoing job_id + job_nonce + Bearer header
+            let (mut s4, _) = listener.accept().expect("accept forge submit");
+            let mut big_buf = [0u8; 8192];
+            let n4 = s4.read(&mut big_buf).expect("read forge submit");
+            let req4 = String::from_utf8_lossy(&big_buf[..n4]).into_owned();
+            assert!(req4.contains(&format!("Authorization: Bearer {secret_expected}")));
+            assert!(req4.contains("\"job_id\":\"job_2026_991\""));
+            assert!(req4.contains("\"job_nonce\":\"nonce_pouc_abc123\""));
+            reply_json(
+                s4,
+                serde_json::json!({
+                    "promoted": true,
+                    "target_cell": "TranscontinentalMobile",
+                    "evaluation": eval_clone,
+                    "reject_reason": null,
+                    "incumbent_tps": 9.25,
+                    "reward_minted_micro": 250_000u64,
+                    "account_balance_micro": 12_750_000u64
+                })
+                .to_string(),
+            );
+
+            // (e) Legacy server GET /api/apk-forge/job WITHOUT job_id/job_nonce
+            let (mut s5, _) = listener.accept().expect("accept legacy job");
+            let _ = s5.read(&mut buf);
+            reply_json(
+                s5,
+                serde_json::json!({
+                    "weakest_cell": "TranscontinentalMobile",
+                    "telemetry": telem,
+                    "current_elite": elite,
+                    "immutable_anchor_min_cosine": 0.965,
+                    "max_vm_steps": 150,
+                    "recent_failed_hypotheses": []
+                })
+                .to_string(),
+            );
+
+            // (f) Legacy POST /api/apk-forge/submit must omit job_id and job_nonce
+            let (mut s6, _) = listener.accept().expect("accept legacy submit");
+            let n6 = s6.read(&mut big_buf).expect("read legacy submit");
+            let req6 = String::from_utf8_lossy(&big_buf[..n6]).into_owned();
+            assert!(!req6.contains("\"job_id\""));
+            assert!(!req6.contains("\"job_nonce\""));
+            reply_json(
+                s6,
+                serde_json::json!({
+                    "promoted": false,
+                    "target_cell": "TranscontinentalMobile",
+                    "evaluation": eval,
+                    "reject_reason": null,
+                    "incumbent_tps": 47.8
+                })
+                .to_string(),
+            );
+        });
+
+        let mut client = ForgeHttpClient::new(format!("http://{addr}"));
+        let claim = client
+            .claim_pairing_code("k9p-4x2", "Pixel_7_arm64-v8a", "ANDROID-NDK")
+            .expect("claim pairing code");
+        assert_eq!(claim.account_handle, "cc1_alex_ro");
+        assert_eq!(claim.device_id, "dev_pixel_01");
+        assert!(!format!("{claim:?}").contains(raw_secret));
+
+        client.set_worker_token(Some(claim.worker_token));
+        let status = client.fetch_worker_status().expect("fetch worker status");
+        assert_eq!(status.account_balance_micro, 12_500_000);
+        assert_eq!(status.device_earned_micro, 4_200_000);
+        assert_eq!(status.verified_batches, 84);
+        assert_eq!(status.promotions_won, 2);
+        assert_eq!(status.display_symbol, "Ŧ");
+
+        let job = client.fetch_job().expect("fetch PoUC job");
+        assert_eq!(job.job_id.as_deref(), Some("job_2026_991"));
+        assert_eq!(job.job_nonce.as_deref(), Some("nonce_pouc_abc123"));
+
+        let sub = client
+            .submit_winning_policy(RegimeCell::TranscontinentalMobile, &g0)
+            .expect("submit PoUC candidate");
+        assert!(sub.promoted);
+        assert_eq!(sub.reward_minted_micro, Some(250_000));
+        assert_eq!(sub.account_balance_micro, Some(12_750_000));
+
+        // Verify legacy job clears challenge and omits job_id/job_nonce on submit
+        let legacy_job = client.fetch_job().expect("fetch legacy job");
+        assert!(legacy_job.job_id.is_none());
+        let legacy_sub = client
+            .submit_winning_policy(RegimeCell::TranscontinentalMobile, &g0)
+            .expect("submit legacy candidate");
+        assert!(!legacy_sub.promoted);
+        assert!(legacy_sub.reward_minted_micro.is_none());
+
+        server_thread.join().expect("join miner mock server");
     }
 
     #[test]

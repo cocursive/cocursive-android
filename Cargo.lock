@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "apk-hardware-guard"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "apk-jni-bridge"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "apk-hardware-guard",
  "apk-mmap-coder",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "apk-mmap-coder"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "apk-hardware-guard",
  "serde",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "apk-policy-synthesizer"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "apk-hardware-guard",
  "apk-mmap-coder",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "apk-ring-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "apk-hardware-guard",
  "apk-jni-bridge",

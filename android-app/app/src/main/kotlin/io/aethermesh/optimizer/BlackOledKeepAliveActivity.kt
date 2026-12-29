@@ -22,9 +22,8 @@ import android.widget.TextView
 
 /**
  * Steady `#000000` zero-flicker OLED keep-alive screen with a tiny, ultra-dim monospace status line
- * that shifts subpixel position every 20 seconds to prevent OLED burn-in.
- * Tapping anywhere exits OLED mode immediately, updates `OptimizerForegroundService`, and unchecks
- * `oledCheckbox` in `MainActivity` without causing a toggle feedback loop.
+ * (including live `Ŧ` Compute Tokens balance when linked) that shifts position every 20 seconds
+ * to prevent OLED burn-in. Tapping anywhere exits OLED mode cleanly.
  */
 class BlackOledKeepAliveActivity : Activity() {
 
@@ -73,7 +72,7 @@ class BlackOledKeepAliveActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        overridePendingTransition(0, 0)
+        suppressActivityTransition(isClosing = false)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val params = window.attributes
@@ -132,13 +131,12 @@ class BlackOledKeepAliveActivity : Activity() {
         super.onStop()
     }
 
-    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         exitOledModeByUserTap()
     }
 
     private fun exitOledModeByUserTap() {
-        // 1. Update OptimizerForegroundService state immediately without stopping the ring.
         OptimizerForegroundService.setOledEnabledFromUi(this, enabled = false, notifyUi = true)
         finishSilently()
     }
@@ -146,6 +144,16 @@ class BlackOledKeepAliveActivity : Activity() {
     private fun finishSilently() {
         if (!isFinishing) {
             finish()
+            suppressActivityTransition(isClosing = true)
+        }
+    }
+
+    private fun suppressActivityTransition(isClosing: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val mode = if (isClosing) OVERRIDE_TRANSITION_CLOSE else OVERRIDE_TRANSITION_OPEN
+            overrideActivityTransition(mode, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
             overridePendingTransition(0, 0)
         }
     }
@@ -153,8 +161,13 @@ class BlackOledKeepAliveActivity : Activity() {
     private fun refreshDimHudLine() {
         val snap = OptimizerForegroundService.readSnapshot()
         val hostLabel = extractCompactHost(snap.serverUrl)
+        val tokenSegment = if (snap.minerLinked) {
+            "  •  ${NativeBridge.formatComputeTokens(snap.accountBalanceMicro)}"
+        } else {
+            ""
+        }
         dimStatusLine.text =
-            "step ${snap.steps}  •  ${"%.1f".format(snap.batteryTempC)}°C  •  ${snap.batteryPct}%  •  $hostLabel ${snap.forgeLinkState}  [tap to wake UI]"
+            "step ${snap.steps}$tokenSegment  •  ${"%.1f".format(snap.batteryTempC)}°C  •  ${snap.batteryPct}%  •  $hostLabel ${snap.forgeLinkState}  [tap to wake UI]"
     }
 
     private fun extractCompactHost(url: String): String {
@@ -194,7 +207,10 @@ class BlackOledKeepAliveActivity : Activity() {
 
     private fun applyImmersiveFullscreen() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                @Suppress("DEPRECATION")
+                window.setDecorFitsSystemWindows(false)
+            }
             window.insetsController?.let { controller ->
                 controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
                 controller.systemBarsBehavior =
