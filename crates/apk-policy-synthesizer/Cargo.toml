@@ -9,5 +9,7 @@ authors.workspace = true
 [dependencies]
 apk-hardware-guard = { path = "../apk-hardware-guard" }
 apk-mmap-coder = { path = "../apk-mmap-coder" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+webpki-roots = "1.0"

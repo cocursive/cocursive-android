@@ -54,7 +54,10 @@ class OptimizerForegroundService : Service() {
             return START_NOT_STICKY
         }
 
-        val serverUrl = intent?.getStringExtra(EXTRA_SERVER_URL) ?: "http://127.0.0.1:8080"
+        val serverUrl = intent?.getStringExtra(EXTRA_SERVER_URL)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://cocursive.com"
         val webhookUrl = intent?.getStringExtra(EXTRA_WEBHOOK_URL)
         val oledDetected = intent?.getBooleanExtra(EXTRA_FORCE_OLED_PANEL, detectLikelyOledPanel())
             ?: detectLikelyOledPanel()
@@ -272,7 +275,7 @@ class OptimizerForegroundService : Service() {
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("AetherMesh Collaborative APK Ring")
+                .setContentTitle("CoCursive AetherMesh APK Ring")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentIntent(pi)
@@ -281,7 +284,7 @@ class OptimizerForegroundService : Service() {
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("AetherMesh Collaborative APK Ring")
+                .setContentTitle("CoCursive AetherMesh APK Ring")
                 .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentIntent(pi)
@@ -294,7 +297,7 @@ class OptimizerForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val chan = NotificationChannel(
                 CHANNEL_ID,
-                "AetherMesh LAN Optimizer Ring",
+                "CoCursive AetherMesh APK Ring",
                 NotificationManager.IMPORTANCE_LOW
             )
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

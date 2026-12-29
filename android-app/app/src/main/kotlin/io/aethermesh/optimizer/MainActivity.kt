@@ -46,7 +46,7 @@ class MainActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "AETHERMESH // APK OPTIMIZER RING"
+            text = "COCURSIVE // AETHERMESH APK RING"
             textSize = 18f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#5CE1E6"))
@@ -60,8 +60,8 @@ class MainActivity : Activity() {
         }
 
         serverInput = EditText(this).apply {
-            setText("http://192.168.1.100:8080")
-            hint = "aethermesh-server Forge URL"
+            setText("https://cocursive.com")
+            hint = "CoCursive Forge URL (https://cocursive.com or http:// LAN)"
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
         }
@@ -80,7 +80,7 @@ class MainActivity : Activity() {
         }
 
         val startButton = Button(this).apply {
-            text = "JOIN LAN RING & START FORGE FGS"
+            text = "CONNECT COCURSIVE & START FORGE FGS"
             setOnClickListener { startRingService() }
         }
 
@@ -90,7 +90,7 @@ class MainActivity : Activity() {
         }
 
         telemetryView = TextView(this).apply {
-            text = "Native NDK Engine Loaded: ${NativeBridge.isNativeLoaded()}\nReady to join 2-4 phone Wi-Fi LAN ring."
+            text = "Native NDK Engine Loaded: ${NativeBridge.isNativeLoaded()}\nCoCursive HTTPS Forge: https://cocursive.com\nReady to join 2-4 phone Wi-Fi LAN ring."
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#A3F7BF"))

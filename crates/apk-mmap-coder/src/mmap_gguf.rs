@@ -465,7 +465,7 @@ impl Drop for FlashWindowView {
 }
 
 /// Performs an atomic, cursor-independent `u64`-offset read from `file` into `dst`.
-pub fn pread_exact_u64(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Result<(), String> {
+pub fn pread_exact_u64(file: &File, offset: u64, dst: &mut [u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -476,17 +476,21 @@ pub fn pread_exact_u64(file: &File, mut offset: u64, mut dst: &mut [u8]) -> Resu
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
-        while !dst.is_empty() {
+        let mut cur_offset = offset;
+        let mut rem = dst;
+        while !rem.is_empty() {
             let n = file
-                .seek_read(dst, offset)
-                .map_err(|e| format!("Windows seek_read failed at offset {offset}: {e}"))?;
+                .seek_read(rem, cur_offset)
+                .map_err(|e| format!("Windows seek_read failed at offset {cur_offset}: {e}"))?;
             if n == 0 {
-                return Err(format!("unexpected EOF during seek_read at offset {offset}"));
+                return Err(format!(
+                    "unexpected EOF during seek_read at offset {cur_offset}"
+                ));
             }
-            offset = offset
+            cur_offset = cur_offset
                 .checked_add(n as u64)
                 .ok_or_else(|| "u64 offset overflow in seek_read".to_string())?;
-            dst = &mut dst[n..];
+            rem = &mut rem[n..];
         }
         Ok(())
     }

@@ -9,7 +9,10 @@ mod tests {
         CollaborativePolicySynthesizer, FailedHypothesis, PolicyProgram, RegimeCell, VmOp,
         IMMUTABLE_ANCHOR_MIN_COSINE, RING_BENCHMARK_SEED,
     };
-    use crate::forge_client::{ForgeHttpClient, NegotiatedForgeSchema};
+    use crate::forge_client::{
+        normalize_forge_base_url, parse_forge_endpoint, ForgeHttpClient, NegotiatedForgeSchema,
+        DEFAULT_FORGE_TIMEOUT_MS,
+    };
     use apk_mmap_coder::lan_ring::{CollaborativeLanRing, VirtualPhoneNode};
     use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
     use std::io::{Read, Write};
@@ -138,6 +141,81 @@ mod tests {
             .expect("submit candidate");
         assert!(res.promoted);
         server_thread.join().expect("join mock server");
+    }
+
+    #[test]
+    fn forge_url_normalization_https_domains_lan_http_and_default_host_headers() {
+        // Explicit https:// and bare production domains normalize to https:// (8000ms WAN timeout)
+        let prod = ForgeHttpClient::new("https://cocursive.com/");
+        assert_eq!(prod.base_url(), "https://cocursive.com");
+        assert_eq!(prod.timeout().as_millis(), DEFAULT_FORGE_TIMEOUT_MS as u128);
+
+        let bare_domain = ForgeHttpClient::new("cocursive.com");
+        assert_eq!(bare_domain.base_url(), "https://cocursive.com");
+        assert_eq!(
+            normalize_forge_base_url("api.cocursive.com/mesh/"),
+            "https://api.cocursive.com/mesh"
+        );
+
+        // Bare private/localhost IPs and custom ports normalize to http://
+        assert_eq!(
+            ForgeHttpClient::new("127.0.0.1").base_url(),
+            "http://127.0.0.1"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("127.0.0.1:8080/").base_url(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("192.168.1.100").base_url(),
+            "http://192.168.1.100"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("10.0.0.42").base_url(),
+            "http://10.0.0.42"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("172.20.1.5").base_url(),
+            "http://172.20.1.5"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("localhost").base_url(),
+            "http://localhost"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("cocursive.com:8080").base_url(),
+            "http://cocursive.com:8080"
+        );
+        assert_eq!(
+            ForgeHttpClient::new("http://cocursive.com").base_url(),
+            "http://cocursive.com"
+        );
+
+        // Default ports (:443 on HTTPS, :80 on HTTP) omit :port from the Host header
+        let ep_https =
+            parse_forge_endpoint("https://cocursive.com", "/api/apk-forge/job").expect("https ep");
+        assert!(ep_https.is_https);
+        assert_eq!(ep_https.host, "cocursive.com");
+        assert_eq!(ep_https.port, 443);
+        assert_eq!(ep_https.host_header, "cocursive.com");
+        assert_eq!(ep_https.full_path, "/api/apk-forge/job");
+
+        let ep_https_explicit =
+            parse_forge_endpoint("https://cocursive.com:443", "/api/apk-forge/submit")
+                .expect("https:443 ep");
+        assert_eq!(ep_https_explicit.host_header, "cocursive.com");
+
+        let ep_http_80 =
+            parse_forge_endpoint("http://192.168.1.100:80", "/api/apk-forge/job").expect("http:80");
+        assert!(!ep_http_80.is_https);
+        assert_eq!(ep_http_80.port, 80);
+        assert_eq!(ep_http_80.host_header, "192.168.1.100");
+
+        // Non-default custom port retains :port in Host header
+        let ep_http_custom = parse_forge_endpoint("http://192.168.1.100:8080", "/api/apk-forge/job")
+            .expect("http:8080");
+        assert_eq!(ep_http_custom.port, 8080);
+        assert_eq!(ep_http_custom.host_header, "192.168.1.100:8080");
     }
 
     #[test]
