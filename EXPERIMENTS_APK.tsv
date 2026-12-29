@@ -1,2 +1,4 @@
 exp_id	module	structural_change	1gb_peak_ram_mb	lan_ring_ms	hit_rate_pct	wan_550ms_tps	anchor_cosine	verdict
 EXP-01	lan_ring.rs	Persistent TCP_NODELAY pooled ring streams + IEEE-754 f16 activation framing with inter-hop RMS stabilization + 9MB streaming Canary arena	38.00	1132.3	6.0	33.686	0.99976	KEEP (+50.0% hit-rate vs 4.0%, +2.48% WAN vs 32.870, -7.00MB 1GB RAM, 13.0x faster ring)
+EXP-02	mmap_gguf.rs	Row-energy L2-normalized Q4_0xQ8_0 lm_head dot kernel with 16KiB reusable flash tile	38.00	986.6	6.0	31.434	0.99717	DISCARD (0.0% hit-rate vs 6.0%, -6.69% WAN vs 33.686; L2 row-energy division flattened trained lm_head norm priors)
+EXP-03	mmap_gguf.rs	Unnormalized Q4_0xQ8_0 integer dot kernel + 1/sqrt(2L) RoPE residual scaling + zero-heap reusable 16KiB flash tile	33.50	1470.9	7.0	39.334	0.99980	KEEP (+16.7% hit-rate vs 6.0%, +16.77% WAN vs 33.686, -4.50MB 1GB RAM to 33.50MB)

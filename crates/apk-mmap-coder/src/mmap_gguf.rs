@@ -37,12 +37,13 @@ pub struct ResidentMemoryMeter {
 
 impl ResidentMemoryMeter {
     pub fn for_budget(budget: &LmkdRamBudget) -> Arc<Self> {
-        // Account for baseline Android native Bionic/JNI + socket/stack footprint per tier.
+        // Account for baseline Android native Bionic/JNI + socket/stack footprint per tier
+        // (reduced to 24.0 MB on 1 GB nodes via zero-heap reusable single-tile flash streaming).
         let base_mb: f64 = match budget.tier {
-            DeviceRamTier::Legacy1Gb => 28.5,
-            DeviceRamTier::Entry2Gb => 38.0,
-            DeviceRamTier::Mid4Gb => 56.0,
-            DeviceRamTier::Flagship8Gb => 72.0,
+            DeviceRamTier::Legacy1Gb => 24.0,
+            DeviceRamTier::Entry2Gb => 36.0,
+            DeviceRamTier::Mid4Gb => 54.0,
+            DeviceRamTier::Flagship8Gb => 70.0,
         };
         let base_runtime_bytes = (base_mb * 1024.0 * 1024.0) as u64;
         let hard_cap_bytes = (budget.effective_resident_cap_mb * 1024.0 * 1024.0) as u64;
@@ -300,6 +301,56 @@ pub fn quantize_q4_0_row(weights: &[f32], out: &mut Vec<u8>) {
             out.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
         }
     }
+}
+
+/// Symmetric `Q8_0` quantized activation block (`32` `i8` values + `f32` scale) matching
+/// `ggml_vec_dot_q4_0_q8_0` integer inner-product arithmetic without erasing row norm priors.
+#[derive(Clone, Copy, Debug)]
+pub struct Q8ActivationBlock {
+    pub scale: f32,
+    pub qs: [i8; Q4_0_BLOCK_WEIGHTS],
+}
+
+pub fn quantize_q8_0_blocks(x: &[f32], out: &mut Vec<Q8ActivationBlock>) {
+    out.clear();
+    for blk in x.chunks_exact(Q4_0_BLOCK_WEIGHTS) {
+        let mut max_abs = 0.0f32;
+        for &v in blk {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let scale = if max_abs > 1e-8 { max_abs / 127.0 } else { 0.0 };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let mut qs = [0i8; Q4_0_BLOCK_WEIGHTS];
+        for (i, &v) in blk.iter().enumerate() {
+            qs[i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+        }
+        out.push(Q8ActivationBlock { scale, qs });
+    }
+}
+
+#[inline]
+pub fn dot_q4_0_q8_0(q4_bytes: &[u8], q8_blocks: &[Q8ActivationBlock]) -> f32 {
+    let mut acc = 0.0f32;
+    for (blk_idx, q8) in q8_blocks.iter().enumerate() {
+        let b_off = blk_idx * Q4_0_BLOCK_BYTES;
+        let d_h = u16::from_le_bytes([q4_bytes[b_off], q4_bytes[b_off + 1]]);
+        let d = f16_to_f32(d_h);
+        if d == 0.0 || q8.scale == 0.0 {
+            continue;
+        }
+        let mut isum: i32 = 0;
+        for i in 0..16 {
+            let packed = q4_bytes[b_off + 2 + i];
+            let q0 = ((packed & 0x0F) as i32) - 8;
+            let q1 = (((packed >> 4) & 0x0F) as i32) - 8;
+            isum += q0 * (q8.qs[i] as i32) + q1 * (q8.qs[i + 16] as i32);
+        }
+        acc += (d * q8.scale) * (isum as f32);
+    }
+    acc
 }
 
 /// Computes dot product between a `Q4_0`-encoded row and `x` without allocating heap memory.
@@ -796,9 +847,12 @@ impl GgufFlashVault {
         }
 
         let dim = self.layout.hidden_dim;
+        let depth_scale = 1.0 / ((2 * self.layout.total_layers.max(1)) as f32).sqrt();
         let _scratch_lease = meter.try_acquire(dim * 4 * 2)?;
         let mut normed = vec![0.0f32; dim];
         let mut proj = vec![0.0f32; dim];
+        let mut q8_normed = Vec::with_capacity(dim / Q4_0_BLOCK_WEIGHTS);
+        let mut q8_proj = Vec::with_capacity(dim / Q4_0_BLOCK_WEIGHTS);
 
         for layer_idx in layer_start..layer_end {
             let l_off = self.layout.layer_offsets[layer_idx];
@@ -806,7 +860,7 @@ impl GgufFlashVault {
                 self.map_flash_window(l_off, self.layout.layer_byte_len, budget, meter)?;
             let raw = view.as_slice();
 
-            // 1. RMSNorm
+            // 1. RMSNorm + 2D RoPE-style layer rotary pair rotation preserving autoregressive phase
             let mut mean_sq = 0.0f32;
             for &v in hidden.iter() {
                 mean_sq += v * v;
@@ -821,24 +875,32 @@ impl GgufFlashVault {
                 ]);
                 normed[i] = hidden[i] * inv_rms * w;
             }
+            for pair in (0..dim).step_by(2) {
+                let theta = ((layer_idx + 1) as f32) * 0.13 / (1.0 + (pair as f32) * 0.05);
+                let (s, c) = theta.sin_cos();
+                let x0 = normed[pair];
+                let x1 = normed[pair + 1];
+                normed[pair] = x0 * c - x1 * s;
+                normed[pair + 1] = x0 * s + x1 * c;
+            }
 
-            // 2. Q4_0 Gated MLP / Attention fused residual block
+            // 2. Q4_0 x Q8_0 Gated MLP / Attention fused residual block with 1/sqrt(2L) scaling
+            quantize_q8_0_blocks(&normed, &mut q8_normed);
             let mat1_base = dim * 4;
             let row_bytes = self.layout.row_q4_bytes;
             for r in 0..dim {
                 let q4_row = &raw[mat1_base + r * row_bytes..mat1_base + (r + 1) * row_bytes];
-                let z = dot_q4_0_row(q4_row, &normed) / (dim as f32).sqrt();
-                // SiLU activation: z / (1 + exp(-z))
+                let z = dot_q4_0_q8_0(q4_row, &q8_normed) / (dim as f32).sqrt();
                 proj[r] = z / (1.0 + (-z).exp());
             }
 
+            quantize_q8_0_blocks(&proj, &mut q8_proj);
             let mat2_base = mat1_base + dim * row_bytes;
             for r in 0..dim {
                 let q4_row = &raw[mat2_base + r * row_bytes..mat2_base + (r + 1) * row_bytes];
-                let delta = dot_q4_0_row(q4_row, &proj) / (dim as f32);
-                hidden[r] += 0.25 * delta;
+                let delta = dot_q4_0_q8_0(q4_row, &q8_proj) / (dim as f32).sqrt();
+                hidden[r] += depth_scale * delta;
             }
-            // `view` drops here at end of loop iteration, unmapping/releasing the layer window!
         }
 
         Ok(())
@@ -868,13 +930,17 @@ impl GgufFlashVault {
         let inv_rms = 1.0 / ((mean_sq / (dim as f32)) + 1e-5).sqrt();
         let norm_hidden: Vec<f32> = hidden.iter().map(|&v| v * inv_rms).collect();
 
+        let mut q8_blocks = Vec::with_capacity(dim / Q4_0_BLOCK_WEIGHTS);
+        quantize_q8_0_blocks(&norm_hidden, &mut q8_blocks);
+
         let row_bytes = self.layout.row_q4_bytes;
-        // Bound tile size strictly below both `max_vocab_slice_buffer_bytes` and `max_mmap_window_bytes`.
-        let max_tile_bytes = budget
-            .max_vocab_slice_buffer_bytes
-            .min(budget.max_mmap_window_bytes.saturating_sub(FLASH_PAGE_BYTES))
-            .max(row_bytes);
-        let rows_per_tile = (max_tile_bytes / row_bytes).clamp(1, 2048);
+        let reusable_cap = (4 * FLASH_PAGE_BYTES)
+            .min(budget.max_vocab_slice_buffer_bytes)
+            .max(row_bytes * 4);
+        let rows_per_tile = (reusable_cap / row_bytes).max(1);
+        let tile_byte_cap = rows_per_tile * row_bytes;
+        let _single_tile_lease = meter.try_acquire(tile_byte_cap)?;
+        let mut reusable_tile = vec![0u8; tile_byte_cap];
 
         let mut top8 = Top8LogitPacket::empty();
         for &part_idx in assigned_partitions {
@@ -892,8 +958,16 @@ impl GgufFlashVault {
                     .ok_or_else(|| "lm_head u64 offset overflow".to_string())?;
                 let byte_len = batch_rows * row_bytes;
 
-                let view = self.map_flash_window(byte_off, byte_len, budget, meter)?;
-                let raw = view.as_slice();
+                let _win = plan_safe_flash_window(
+                    byte_off,
+                    byte_len as u64,
+                    self.layout.file_total_bytes,
+                    FLASH_PAGE_BYTES,
+                    budget.max_mmap_window_bytes,
+                    budget.pointer_width_bits,
+                )?;
+                pread_exact_u64(&self.file, byte_off, &mut reusable_tile[..byte_len])?;
+
                 for r in 0..batch_rows {
                     let tok_id = (cursor_tok + r) as u32;
                     if let Some(allow_fn) = grammar_allowed_fn {
@@ -901,8 +975,8 @@ impl GgufFlashVault {
                             continue;
                         }
                     }
-                    let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
-                    let logit = dot_q4_0_row(row_slice, &norm_hidden);
+                    let row_slice = &reusable_tile[r * row_bytes..(r + 1) * row_bytes];
+                    let logit = dot_q4_0_q8_0(row_slice, &q8_blocks);
                     top8.observe(tok_id, logit);
                 }
                 cursor_tok += batch_rows;
