@@ -1337,6 +1337,136 @@ impl CollaborativePolicySynthesizer {
         bucket.push(Self::genome_coords(g));
     }
 
+    /// Zero-FWHT closed-form analytical surrogate estimating multi-tick Sequoia + GGPO throughput
+    /// in ~200 ns, enabling finite-difference directional sensitivity probing before Canary/Anchor eval.
+    fn fast_surrogate_score(g: &SynthesizedAstGenome, inputs: &PolicyInputs) -> f32 {
+        let bits = snap_quant_bits(g.q_bits);
+        if bits < 4 {
+            return 0.0;
+        }
+        let est_cos = if bits == 4 {
+            (0.985 + 0.014 * g.error_beta).clamp(0.966, 0.9985)
+        } else {
+            0.9997
+        };
+        let jit_ratio = inputs.jitter_ms / inputs.rtt_ms.clamp(1.0, 5000.0);
+        let rtt_c = if jit_ratio > g.jitter_ratio_gate {
+            g.burst_rtt_coeff
+        } else {
+            g.calm_rtt_coeff
+        };
+        let tick_ms =
+            (rtt_c * inputs.rtt_ms + g.jit_coeff * inputs.jitter_ms).clamp(MIN_TICK_MS, MAX_TICK_MS);
+        let cover_ms = (inputs.rtt_ms.max(1.0) + inputs.jitter_ms.max(0.0)).max(tick_ms);
+        let in_flight = ((cover_ms / tick_ms).ceil() as usize).clamp(MIN_IN_FLIGHT, MAX_IN_FLIGHT);
+        let deadline_ms = tick_ms * (in_flight as f32);
+        let upload_budget =
+            ((inputs.upload_mbps.max(0.25) * 112_500.0 * (tick_ms / 1000.0)) as usize).max(256);
+
+        let bytes_per_node = 3 * estimate_packet_wire_bytes(1536, bits);
+        let lookahead = ((inputs.upload_mbps * tick_ms * g.bdp_node_scale * inputs.ema_accept_rate)
+            .round() as isize)
+            .clamp(MIN_LOOKAHEAD_NODES as isize, MAX_LOOKAHEAD_NODES as isize)
+            as usize;
+        let (node_cnt, wire_bytes, exp_toks) = expected_sequoia_tree_tokens(
+            lookahead,
+            bytes_per_node,
+            upload_budget,
+            inputs.ema_accept_rate,
+            est_cos,
+        );
+
+        let wire_tx_ms = ((wire_bytes as f32) * 8.0) / (inputs.upload_mbps.max(0.25) * 1_000.0);
+        let stage_ms = 36.0 * (1.0 + 0.045 * (node_cnt as f32));
+        let base_step_ms = tick_ms.max(wire_tx_ms).max(stage_ms);
+        let intra_ms = inputs.rtt_ms.min(116.0);
+
+        // Two-point Gauss-quadrature jitter expectation (calm 0.35*sigma + burst 1.25*sigma).
+        let mut tot_ms = 0.0f32;
+        let mut tot_toks = 0.0f32;
+        for &j_mult in &[0.35f32, 1.25f32] {
+            let arr_ms = inputs.rtt_ms + intra_ms + j_mult * inputs.jitter_ms + wire_tx_ms + stage_ms;
+            if arr_ms <= deadline_ms {
+                tot_ms += base_step_ms;
+                tot_toks += exp_toks;
+            } else {
+                let over = (arr_ms - deadline_ms) / inputs.rtt_ms.max(20.0);
+                let pred_cos = (est_cos - 0.012 * (1.0 + over)).clamp(0.0, 1.0);
+                if pred_cos >= g.rollback_threshold {
+                    let lax = (0.975 - g.rollback_threshold).max(0.0) * 3.2;
+                    tot_ms += base_step_ms;
+                    tot_toks += exp_toks * (1.0 - lax).clamp(0.35, 1.0);
+                } else {
+                    tot_ms += base_step_ms + 0.55 * inputs.rtt_ms + wire_tx_ms;
+                    tot_toks += 1.0;
+                }
+            }
+        }
+        (tot_toks * 1000.0) / tot_ms.max(1.0)
+    }
+
+    /// Applies one damped finite-difference sensitivity probe across target + WAN tail inputs,
+    /// nudging sub-optimal proposals across deadline boundaries while preserving niche diversity.
+    fn probe_surrogate_sensitivity(
+        &self,
+        target_cell: RegimeCell,
+        mut g: SynthesizedAstGenome,
+    ) -> SynthesizedAstGenome {
+        let primary = target_cell.canonical_inputs();
+        let wan_550 = RegimeCell::TranscontinentalMobile.canonical_inputs();
+        let wan_800 = PolicyInputs {
+            rtt_ms: 800.0,
+            jitter_ms: 145.0,
+            upload_mbps: 14.0,
+            free_ram_mb: 384.0,
+            ema_accept_rate: 0.70,
+        };
+        let eval_obj = |cand: &SynthesizedAstGenome| -> f32 {
+            0.50 * Self::fast_surrogate_score(cand, &primary)
+                + 0.30 * Self::fast_surrogate_score(cand, &wan_550)
+                + 0.20 * Self::fast_surrogate_score(cand, &wan_800)
+        };
+
+        let mut base_score = eval_obj(&g);
+
+        // 1. Finite-difference probe on calm/burst RTT coefficients
+        for delta_rtt in [-0.035f32, 0.035f32] {
+            let mut probe = g;
+            probe.calm_rtt_coeff = (g.calm_rtt_coeff + delta_rtt).clamp(0.08, 0.36);
+            probe.burst_rtt_coeff =
+                (g.burst_rtt_coeff + delta_rtt).clamp(probe.calm_rtt_coeff + 0.01, 0.44);
+            let s = eval_obj(&probe);
+            if s > base_score + 0.25 {
+                g = probe;
+                base_score = s;
+            }
+        }
+
+        // 2. Finite-difference probe on BDP lookahead scale
+        for delta_bdp in [-0.006f32, 0.008f32] {
+            let mut probe = g;
+            probe.bdp_node_scale = (g.bdp_node_scale + delta_bdp).clamp(0.006, 0.048);
+            let s = eval_obj(&probe);
+            if s > base_score + 0.20 {
+                g = probe;
+                base_score = s;
+            }
+        }
+
+        // 3. Finite-difference probe on GGPO rollback threshold around 0.975 knee
+        for delta_rb in [-0.004f32, 0.004f32] {
+            let mut probe = g;
+            probe.rollback_threshold = (g.rollback_threshold + delta_rb).clamp(0.968, 0.986);
+            let s = eval_obj(&probe);
+            if s > base_score + 0.15 {
+                g = probe;
+                base_score = s;
+            }
+        }
+
+        g
+    }
+
     fn project_away_from_tabu(&self, cell_idx: usize, mut g: SynthesizedAstGenome) -> SynthesizedAstGenome {
         let bucket = &self.tabu_archive[cell_idx];
         if bucket.is_empty() {
@@ -1415,7 +1545,8 @@ impl CollaborativePolicySynthesizer {
         let lan_wire_bytes_used = decoded_tokens.len() * per_step_lan_wire_bytes;
 
         let raw_genome = self.decode_tokens_to_genome(cell_idx, &decoded_tokens, &neg_filter);
-        let genome = self.project_away_from_tabu(cell_idx, raw_genome);
+        let tabu_clean = self.project_away_from_tabu(cell_idx, raw_genome);
+        let genome = self.probe_surrogate_sensitivity(target_cell, tabu_clean);
         let policy_id = format!(
             "apk-qwen-g{gen:03}-{}-{:04x}",
             target_cell.as_str().to_lowercase(),

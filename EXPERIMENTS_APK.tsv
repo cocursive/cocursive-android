@@ -5,3 +5,4 @@ EXP-03	mmap_gguf.rs	Unnormalized Q4_0xQ8_0 integer dot kernel + 1/sqrt(2L) RoPE 
 EXP-04	lan_ring.rs	Stratified round-robin multi-shard Top-8 merge with 128-entry ring prefix cache	32.75	1531.8	4.0	30.829	0.99999	DISCARD (-42.9% hit-rate vs 7.0%, -21.62% WAN vs 39.334; forced shard stratification displaced global Top-4 logits)
 EXP-05	evolutionary_dsl.rs	Failure-archive Tabu hyperplane repulsion + 0.965 Anchor outlier 4/6-bit high-beta quantization prior	33.50	1840.5	15.0	42.451	0.99977	KEEP (+114.3% hit-rate vs 7.0%, +7.92% WAN vs 39.334)
 EXP-06	evolutionary_dsl.rs	MAP-Elites UCB1 curiosity-driven parent archive & bottleneck regime selection	33.50	2011.9	17.0	44.618	0.99975	KEEP (+13.3% hit-rate vs 15.0%, +5.10% WAN vs 42.451)
+EXP-07	evolutionary_dsl.rs	Zero-FWHT closed-form surrogate finite-difference directional sensitivity probing before Canary/Anchor eval	33.50	1891.5	28.0	47.262	0.99979	KEEP (+64.7% hit-rate vs 17.0%, +5.93% WAN vs 44.618)
