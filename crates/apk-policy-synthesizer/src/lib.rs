@@ -5,14 +5,17 @@ pub mod forge_client;
 #[cfg(test)]
 mod tests {
     use crate::evolutionary_dsl::{
-        evaluate_local_anchor_guard, hash_vm_instructions, AnchorRejectReason, CellEliteEntry,
-        CollaborativePolicySynthesizer, FailedHypothesis, PolicyProgram, RegimeCell, VmOp,
-        IMMUTABLE_ANCHOR_MIN_COSINE, RING_BENCHMARK_SEED,
+        encode_decode_fwht_sign_coherent, evaluate_local_anchor_guard, fwht_inplace,
+        hash_vm_instructions, prune_candidate_dead_stores, select_adaptive_quant_bits,
+        simplify_and_prune_vm_instructions, AnchorRejectReason, CellEliteEntry,
+        CollaborativePolicySynthesizer, FailedHypothesis, PolicyInputs, PolicyProgram, RegimeCell,
+        SynthesizedAstGenome, VmOp, IMMUTABLE_ANCHOR_MIN_COSINE, RING_BENCHMARK_SEED,
     };
     use crate::forge_client::{
-        endpoint_allows_bearer_token, exchange_http11_over_stream, mask_worker_token,
-        normalize_forge_base_url, parse_forge_endpoint, ForgeHttpClient, NegotiatedForgeSchema,
-        COMPUTE_TOKEN_SYMBOL, DEFAULT_FORGE_TIMEOUT_MS, MAX_HTTP_RESPONSE_BYTES,
+        endpoint_allows_bearer_token, exchange_http11_over_stream, is_trusted_update_https_url,
+        mask_worker_token, normalize_forge_base_url, parse_apk_update_manifest,
+        parse_forge_endpoint, ForgeHttpClient, NegotiatedForgeSchema, COMPUTE_TOKEN_SYMBOL,
+        DEFAULT_FORGE_TIMEOUT_MS, FORGE_USER_AGENT, MAX_HTTP_RESPONSE_BYTES,
     };
     use apk_mmap_coder::lan_ring::{CollaborativeLanRing, VirtualPhoneNode};
     use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
@@ -319,7 +322,7 @@ mod tests {
                 s1,
                 serde_json::json!({
                     "worker_token": secret_expected,
-                    "account_handle": "cc1_alex_ro",
+                    "account_handle": "cc1_miner_demo",
                     "device_id": "dev_pixel_01",
                     "label": "Pixel Drawer Node"
                 })
@@ -335,7 +338,7 @@ mod tests {
             reply_json(
                 s2,
                 serde_json::json!({
-                    "account_handle": "cc1_alex_ro",
+                    "account_handle": "cc1_miner_demo",
                     "device_id": "dev_pixel_01",
                     "device_label": "Pixel Drawer Node",
                     "account_balance_micro": 12_500_000u64,
@@ -428,7 +431,7 @@ mod tests {
         let claim = client
             .claim_pairing_code("k9p-4x2", "Pixel_7_arm64-v8a", "ANDROID-NDK")
             .expect("claim pairing code");
-        assert_eq!(claim.account_handle, "cc1_alex_ro");
+        assert_eq!(claim.account_handle, "cc1_miner_demo");
         assert_eq!(claim.device_id, "dev_pixel_01");
         assert!(!format!("{claim:?}").contains(raw_secret));
 
@@ -842,5 +845,427 @@ mod tests {
         p1.shutdown();
         p2.shutdown();
         let _ = std::fs::remove_file(&vault_path);
+    }
+
+    #[test]
+    fn sign_coherent_fwht_matches_server_weighting_and_cuts_feedback_on_sign_inversion() {
+        // 1. Verify Radix-4 fwht_inplace is an exact orthonormal involution.
+        let orig: Vec<f32> = (0..64)
+            .map(|i| ((i as f32) * 0.37).sin() * if i == 7 { 25.0 } else { 1.0 })
+            .collect();
+        let mut buf = orig.clone();
+        fwht_inplace(&mut buf);
+        fwht_inplace(&mut buf);
+        for (&a, &b) in orig.iter().zip(buf.iter()) {
+            assert!((a - b).abs() < 1e-5, "FWHT involution mismatch: {a} vs {b}");
+        }
+
+        // 2. Verify sign-coherent error feedback cuts strictly to 0.0 when x * prev_input <= 0
+        //    and applies `beta * (|x| / (|x| + 1.25 * |x - prev| + 1e-7)) * err` when x * prev > 0.
+        let dim = 32usize;
+        let beta = 0.75f32;
+        let step1: Vec<f32> = (0..dim)
+            .map(|i| if i % 2 == 0 { 2.4 + (i as f32) * 0.1 } else { -1.8 - (i as f32) * 0.05 })
+            .collect();
+
+        let mut err_sc = vec![0.0f32; dim];
+        let mut prev_sc = vec![0.0f32; dim];
+        let _dec1 = encode_decode_fwht_sign_coherent(&step1, &mut err_sc, &mut prev_sc, beta, 4);
+        assert_eq!(prev_sc, step1);
+        assert!(
+            err_sc.iter().any(|e| e.abs() > 1e-4),
+            "4-bit step 1 must leave non-zero quantization residual in error_buf"
+        );
+
+        // Step 2A: Invert every channel's sign (`x * prev < 0`) -> `w` MUST be 0.0 everywhere,
+        // meaning output must match a fresh zero-error-buf encode of `step2_flipped`!
+        let step2_flipped: Vec<f32> = step1.iter().map(|&v| -0.9 * v).collect();
+        let mut err_flip = err_sc.clone();
+        let mut prev_flip = prev_sc.clone();
+        let dec_flipped =
+            encode_decode_fwht_sign_coherent(&step2_flipped, &mut err_flip, &mut prev_flip, beta, 4);
+
+        let mut zero_err = vec![0.0f32; dim];
+        let mut zero_prev = vec![0.0f32; dim];
+        let dec_fresh =
+            encode_decode_fwht_sign_coherent(&step2_flipped, &mut zero_err, &mut zero_prev, beta, 4);
+        assert_eq!(
+            dec_flipped, dec_fresh,
+            "sign-inverted channels must cut feedback weight w to 0.0"
+        );
+
+        // Step 2B: Same-sign continuation (`x * prev > 0`) -> weighted feedback actively reduces cumulative error!
+        let step2_coherent: Vec<f32> = step1.iter().map(|&v| 0.95 * v).collect();
+        let mut err_coh = err_sc;
+        let mut prev_coh = prev_sc;
+        let dec_coherent = encode_decode_fwht_sign_coherent(
+            &step2_coherent,
+            &mut err_coh,
+            &mut prev_coh,
+            beta,
+            4,
+        );
+        let mut zero_err2 = vec![0.0f32; dim];
+        let mut zero_prev2 = vec![0.0f32; dim];
+        let dec_uncorrected = encode_decode_fwht_sign_coherent(
+            &step2_coherent,
+            &mut zero_err2,
+            &mut zero_prev2,
+            0.0,
+            4,
+        );
+        assert_ne!(
+            dec_coherent, dec_uncorrected,
+            "same-sign channels must apply non-zero sign-coherent error feedback"
+        );
+    }
+
+    #[test]
+    fn dead_store_pruning_eliminates_overwritten_r10_to_r14_outputs_and_preserves_semantics() {
+        let unpruned = vec![
+            // Dead early writes to all 5 output registers r10..=r14 and scratch r5..r9, r15:
+            VmOp::LoadConst { dst: 10, val: 4.0 },
+            VmOp::LoadConst { dst: 11, val: 0.25 },
+            VmOp::Clamp {
+                dst: 12,
+                src: 0,
+                lo: 90.0,
+                hi: 300.0,
+            },
+            VmOp::LoadConst { dst: 13, val: 5.0 },
+            VmOp::LoadConst {
+                dst: 14,
+                val: 0.990,
+            },
+            VmOp::Mul { dst: 6, a: 0, b: 1 },
+            VmOp::LoadConst {
+                dst: 15,
+                val: 999.0,
+            },
+            VmOp::RepeatBlock { span: 2, count: 0 }, // No-op zero-count RepeatBlock
+            // Live read-modify-write chain on r10 (4.0 + 4.0 = 8.0) -> MUST be preserved!
+            VmOp::LoadConst { dst: 10, val: 4.0 },
+            VmOp::Add {
+                dst: 10,
+                a: 10,
+                b: 10,
+            },
+            VmOp::Move { dst: 10, src: 10 }, // Identity move -> MUST be pruned!
+            // Redundant SelectGt on r11 where both branches equal constant 0.52 -> folds to LoadConst!
+            VmOp::LoadConst { dst: 11, val: 0.52 },
+            VmOp::LoadConst { dst: 5, val: 0.52 },
+            VmOp::LoadConst { dst: 15, val: 90.0 },
+            VmOp::SelectGt {
+                dst: 11,
+                lhs: 0,
+                rhs: 15,
+                if_true: 5,
+                if_false: 11,
+            },
+            // Final live definitions for r12, r13, r14 (overwriting earlier r12..r14 dead stores):
+            VmOp::Clamp {
+                dst: 12,
+                src: 0,
+                lo: 80.0,
+                hi: 450.0,
+            },
+            VmOp::LoadConst { dst: 13, val: 14.0 },
+            VmOp::LoadConst {
+                dst: 14,
+                val: 0.978,
+            },
+        ];
+
+        let prog_raw = PolicyProgram {
+            policy_id: "raw-dead-stores".to_string(),
+            generation: 7,
+            author: "test".to_string(),
+            instructions: unpruned.clone(),
+        };
+        let mut prog_pruned = prog_raw.clone();
+        prune_candidate_dead_stores(&mut prog_pruned);
+
+        assert_eq!(
+            prog_pruned.instructions.len(),
+            6,
+            "expected exactly 6 live instructions after pruning r10..r14 dead stores, got {}: {:?}",
+            prog_pruned.instructions.len(),
+            prog_pruned.instructions
+        );
+        assert!(prog_pruned.instructions.len() < unpruned.len());
+
+        // Verify bit-identical VM outputs across all 4 regime profiles with strictly fewer VM steps!
+        for cell in RegimeCell::ALL {
+            let inp = cell.canonical_inputs();
+            let (out_raw, steps_raw) = prog_raw.evaluate(&inp).expect("eval raw");
+            let (out_pruned, steps_pruned) = prog_pruned.evaluate(&inp).expect("eval pruned");
+            assert_eq!(out_raw, out_pruned, "pruning altered outputs on {cell:?}");
+            assert_eq!(out_pruned.quant_bits, 8);
+            assert!((out_pruned.error_beta - 0.52).abs() < 1e-6);
+            assert!(steps_pruned < steps_raw);
+        }
+
+        // Also ensure direct simplify_and_prune_vm_instructions prunes consecutive r10..r14 overwrites to 1 op each.
+        let minimal = simplify_and_prune_vm_instructions(vec![
+            VmOp::LoadConst { dst: 10, val: 4.0 },
+            VmOp::LoadConst { dst: 10, val: 6.0 },
+        ]);
+        assert_eq!(minimal, vec![VmOp::LoadConst { dst: 10, val: 6.0 }]);
+    }
+
+    #[test]
+    fn adaptive_quant_bits_beta_search_space_and_live_job_telemetry_override_canonical_fallback() {
+        // 1. Adaptive {4, 6, 8}-bit selection responds to bandwidth & RTT without fixed 75% 6-bit bias.
+        let low_up = PolicyInputs {
+            rtt_ms: 190.0,
+            jitter_ms: 40.0,
+            upload_mbps: 5.5,
+            free_ram_mb: 512.0,
+            ema_accept_rate: 0.72,
+        };
+        let high_bw_lan = PolicyInputs {
+            rtt_ms: 9.0,
+            jitter_ms: 1.5,
+            upload_mbps: 240.0,
+            free_ram_mb: 2048.0,
+            ema_accept_rate: 0.80,
+        };
+        assert_eq!(select_adaptive_quant_bits(&low_up, 0.20), 4.0);
+        assert_eq!(select_adaptive_quant_bits(&low_up, 0.70), 6.0);
+        assert_eq!(select_adaptive_quant_bits(&low_up, 0.92), 8.0);
+        assert_eq!(select_adaptive_quant_bits(&high_bw_lan, 0.20), 8.0);
+        assert_eq!(select_adaptive_quant_bits(&high_bw_lan, 0.60), 6.0);
+        assert_eq!(select_adaptive_quant_bits(&high_bw_lan, 0.90), 4.0);
+
+        // 2. Live telemetry (`> 0`) overrides canonical_inputs, while missing/zero/negative falls back to canonical_inputs.
+        let mut synth = CollaborativePolicySynthesizer::new(RING_BENCHMARK_SEED);
+        assert_eq!(
+            synth.active_telemetry_for_cell(RegimeCell::ConstrainedUpload),
+            RegimeCell::ConstrainedUpload.canonical_inputs()
+        );
+
+        let live_fiber_like = PolicyInputs {
+            rtt_ms: 12.0,
+            jitter_ms: 2.0,
+            upload_mbps: 180.0,
+            free_ram_mb: 3072.0,
+            ema_accept_rate: 0.82,
+        };
+        synth.observe_job_telemetry(RegimeCell::ConstrainedUpload, Some(live_fiber_like));
+        assert_eq!(
+            synth.active_telemetry_for_cell(RegimeCell::ConstrainedUpload),
+            live_fiber_like
+        );
+
+        // Probing surrogate sensitivity with 180 Mbps live telemetry can upgrade from 4-bit to 6/8-bit
+        // and keeps error_beta inside `[0.10, 0.88]`.
+        let mut seed_genome = SynthesizedAstGenome::default_anchor();
+        seed_genome.q_bits = 4.0;
+        seed_genome.error_beta = 0.22;
+        let probed =
+            synth.probe_surrogate_sensitivity(RegimeCell::ConstrainedUpload, seed_genome);
+        assert!(
+            (0.10..=0.88).contains(&probed.error_beta),
+            "error_beta {} escaped [0.10, 0.88]",
+            probed.error_beta
+        );
+        assert!(probed.q_bits >= 6.0);
+
+        // Invalid (0.0 or negative) telemetry must fall back cleanly to canonical_inputs.
+        synth.observe_job_telemetry(
+            RegimeCell::ConstrainedUpload,
+            Some(PolicyInputs::zero()),
+        );
+        assert_eq!(
+            synth.active_telemetry_for_cell(RegimeCell::ConstrainedUpload),
+            RegimeCell::ConstrainedUpload.canonical_inputs()
+        );
+    }
+
+    #[test]
+    fn forge_http_client_sends_v044_user_agent_reuses_keepalive_socket_and_retries_on_idle_drop() {
+        assert_eq!(FORGE_USER_AGENT, "CoCursive-Android-NDK/0.4.4");
+        assert_eq!(
+            FORGE_USER_AGENT,
+            format!("CoCursive-Android-NDK/{}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let g0 = PolicyProgram::baseline_g0();
+        let telem = RegimeCell::RegionalCellular.canonical_inputs();
+        let eval =
+            evaluate_local_anchor_guard(&g0, RegimeCell::RegionalCellular, &telem).expect("eval");
+        let elite = CellEliteEntry {
+            cell: RegimeCell::RegionalCellular,
+            telemetry: telem,
+            program: g0.clone(),
+            active_outputs: eval.outputs,
+            anchor_cosine: eval.anchor_cosine,
+            effective_tokens_per_sec: eval.effective_tokens_per_sec,
+            vm_steps: eval.vm_steps,
+            promotions_count: 1,
+            samples_ingested: 6,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive mock server");
+        let addr = listener.local_addr().expect("addr");
+        let accept_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_counter_srv = std::sync::Arc::clone(&accept_counter);
+
+        let server_thread = std::thread::spawn(move || {
+            // Connection #1 handles TWO sequential HTTP/1.1 Keep-Alive requests on the SAME socket,
+            // then simulates Caddy closing the idle socket before Request #3!
+            let (mut conn1, _) = listener.accept().expect("accept conn 1");
+            accept_counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut buf = [0u8; 8192];
+
+            // Request 1 on conn1: GET /api/apk-forge/job
+            let n1 = conn1.read(&mut buf).expect("read req 1");
+            let req1 = String::from_utf8_lossy(&buf[..n1]);
+            assert!(req1.contains("User-Agent: CoCursive-Android-NDK/0.4.4\r\n"));
+            assert!(req1.contains("Connection: keep-alive\r\n"));
+            let job_body = serde_json::json!({
+                "weakest_cell": "RegionalCellular",
+                "telemetry": telem,
+                "current_elite": elite,
+                "immutable_anchor_min_cosine": 0.965,
+                "max_vm_steps": 150,
+                "recent_failed_hypotheses": []
+            })
+            .to_string();
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{job_body}",
+                job_body.len()
+            );
+            conn1.write_all(resp1.as_bytes()).expect("write resp 1");
+            conn1.flush().expect("flush resp 1");
+
+            // Request 2 on THE SAME conn1: POST /api/apk-forge/submit (zero new TCP accept!)
+            let n2 = conn1.read(&mut buf).expect("read req 2 on reused keep-alive socket");
+            assert!(n2 > 0, "client must reuse keep-alive conn1 for second request");
+            let req2 = String::from_utf8_lossy(&buf[..n2]);
+            assert!(req2.contains("POST /api/apk-forge/submit HTTP/1.1"));
+            assert!(req2.contains("User-Agent: CoCursive-Android-NDK/0.4.4\r\n"));
+            let sub_body = serde_json::json!({
+                "promoted": false,
+                "target_cell": "RegionalCellular",
+                "evaluation": eval,
+                "reject_reason": null,
+                "incumbent_tps": 35.0
+            })
+            .to_string();
+            let resp2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{sub_body}",
+                sub_body.len()
+            );
+            conn1.write_all(resp2.as_bytes()).expect("write resp 2");
+            conn1.flush().expect("flush resp 2");
+
+            // Simulate server/Caddy closing the idle socket while client still has it pooled!
+            drop(conn1);
+
+            // Connection #2: Client must transparently reconnect (1 automatic retry) for Request 3!
+            let (mut conn2, _) = listener.accept().expect("accept conn 2 after idle close");
+            accept_counter_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n3 = conn2.read(&mut buf).expect("read req 3 on reconnected socket");
+            let req3 = String::from_utf8_lossy(&buf[..n3]);
+            assert!(req3.contains("GET /api/apk-forge/job HTTP/1.1"));
+            conn2.write_all(resp1.as_bytes()).expect("write resp 3");
+        });
+
+        let mut client = ForgeHttpClient::new(format!("http://{addr}"));
+        let _j1 = client.fetch_job().expect("req 1 fetch_job");
+        assert!(client.has_pooled_connection());
+        let _s2 = client
+            .submit_winning_policy(RegimeCell::RegionalCellular, &g0)
+            .expect("req 2 submit over reused keep-alive socket");
+        assert!(client.has_pooled_connection());
+        let _j3 = client
+            .fetch_job()
+            .expect("req 3 fetch_job must succeed via transparent 1-retry reconnect");
+
+        server_thread.join().expect("join keep-alive server");
+        assert_eq!(
+            accept_counter.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "3 HTTP requests (2 keep-alive + 1 post-drop reconnect) must use exactly 2 TCP accepts"
+        );
+    }
+
+    #[test]
+    fn update_checker_manifest_parser_enforces_https_domain_allowlist_and_sha256_integrity() {
+        let valid_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
+        let manifest_v10 = serde_json::json!({
+            "version_code": 10,
+            "version_name": "0.4.5",
+            "download_url": "https://cocursive.com/AetherMesh-Optimizer.apk",
+            "github_release_url": "https://github.com/cocursive/aethermesh-optimizer/releases/tag/v0.4.5",
+            "sha256": format!("{valid_sha}  AetherMesh-Optimizer.apk"),
+            "notes": "Sign-coherent FWHT & keep-alive battery optimization."
+        })
+        .to_string();
+
+        // Newer version_code (10 > 9) returns Some(VerifiedApkUpdate).
+        let upd = parse_apk_update_manifest(&manifest_v10, 9)
+            .expect("valid manifest")
+            .expect("update should be available for v9 -> v10");
+        assert_eq!(upd.version_code, 10);
+        assert_eq!(upd.version_name, "0.4.5");
+        assert_eq!(upd.sha256, valid_sha);
+        assert_eq!(upd.sha256_short, "a1b2c3d4...ddeeff00");
+        assert!(upd.github_release_url.is_some());
+
+        // Same or newer installed version (10 <= 10, 10 <= 11) returns Ok(None).
+        assert!(parse_apk_update_manifest(&manifest_v10, 10)
+            .expect("same version")
+            .is_none());
+        assert!(parse_apk_update_manifest(&manifest_v10, 11)
+            .expect("newer installed version")
+            .is_none());
+
+        // Strict HTTPS & domain allowlist checks (`cocursive.com` & `github.com` only).
+        assert!(is_trusted_update_https_url(
+            "https://cocursive.com/AetherMesh-Optimizer.apk"
+        ));
+        assert!(is_trusted_update_https_url(
+            "https://cdn.cocursive.com/releases/AetherMesh-Optimizer.apk"
+        ));
+        assert!(is_trusted_update_https_url(
+            "https://github.com/org/repo/releases/download/v0.4.5/app.apk"
+        ));
+
+        for bad_url in [
+            "http://cocursive.com/AetherMesh-Optimizer.apk",
+            "https://evil-domain.org/AetherMesh-Optimizer.apk",
+            "https://cocursive.com.evil.org/AetherMesh-Optimizer.apk",
+            "https://cocursive.com@evil.org/AetherMesh-Optimizer.apk",
+            "javascript:alert(1)",
+            "file:///sdcard/Download/app.apk",
+        ] {
+            assert!(
+                !is_trusted_update_https_url(bad_url),
+                "untrusted update URL must be rejected: {bad_url}"
+            );
+            let bad_manifest = serde_json::json!({
+                "version_code": 12,
+                "version_name": "0.5.0",
+                "download_url": bad_url,
+                "sha256": valid_sha
+            })
+            .to_string();
+            assert!(
+                parse_apk_update_manifest(&bad_manifest, 9).is_err(),
+                "manifest with untrusted download_url must fail closed: {bad_url}"
+            );
+        }
+
+        // Malformed SHA-256 (wrong length or non-hex) must fail closed.
+        let bad_sha_manifest = serde_json::json!({
+            "version_code": 12,
+            "version_name": "0.5.0",
+            "download_url": "https://cocursive.com/AetherMesh-Optimizer.apk",
+            "sha256": "deadbeef_too_short"
+        })
+        .to_string();
+        assert!(parse_apk_update_manifest(&bad_sha_manifest, 9).is_err());
     }
 }

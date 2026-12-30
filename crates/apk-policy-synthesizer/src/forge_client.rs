@@ -9,13 +9,15 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Default WAN-resilient socket connect/read/write timeout (8,000 ms).
 pub const DEFAULT_FORGE_TIMEOUT_MS: u64 = 8_000;
 /// Strict upper bound (256 KiB) on inbound HTTP/1.1 response headers + body in JNI/NDK memory.
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
+/// Canonical HTTP `User-Agent` header identifying native Android NDK v0.4.4 Forge miners.
+pub const FORGE_USER_AGENT: &str = "CoCursive-Android-NDK/0.4.4";
 /// CoCursive Compute Token symbol (`Ŧ`, Unicode U+0166).
 pub const COMPUTE_TOKEN_SYMBOL: &str = "\u{0166}";
 /// Micro-token fixed-point denominator (`1 Ŧ = 1_000_000` micro-tokens).
@@ -149,7 +151,182 @@ pub struct ApkForgeJob {
 }
 
 fn default_telemetry_fallback() -> PolicyInputs {
-    RegimeCell::TranscontinentalMobile.canonical_inputs()
+    PolicyInputs::zero()
+}
+
+impl ApkForgeJob {
+    /// Returns live `job.telemetry` when finite and strictly positive (`> 0`), falling back
+    /// cleanly to `self.weakest_cell.canonical_inputs()` when telemetry is absent or invalid.
+    pub fn effective_telemetry(&self) -> PolicyInputs {
+        if self.telemetry.is_valid_live() {
+            self.telemetry
+        } else if self.current_elite.telemetry.is_valid_live() {
+            self.current_elite.telemetry
+        } else {
+            self.weakest_cell.canonical_inputs()
+        }
+    }
+}
+
+/// Verified open-source APK update notification descriptor (strictly HTTPS `cocursive.com` / `github.com`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedApkUpdate {
+    pub version_code: u32,
+    pub version_name: String,
+    pub download_url: String,
+    pub github_release_url: Option<String>,
+    pub sha256: String,
+    pub sha256_short: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct RawApkVersionManifest {
+    version_code: u32,
+    version_name: String,
+    #[serde(default)]
+    download_url: Option<String>,
+    #[serde(default)]
+    github_release_url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// Verifies that an update URL uses `https://` without userinfo spoofing and targets
+/// `cocursive.com` (or `*.cocursive.com`) or `github.com` (or `*.github.com`).
+pub fn is_trusted_update_https_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.len() < 10
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    if !trimmed[..8].eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let after_scheme = &trimmed[8..];
+    let authority_end = after_scheme
+        .find(|c| matches!(c, '/' | '?' | '#'))
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let Ok((host_only, _, _)) = split_authority_host_port(authority) else {
+        return false;
+    };
+    let host = host_only.trim().to_ascii_lowercase();
+    host == "cocursive.com"
+        || host.ends_with(".cocursive.com")
+        || host == "github.com"
+        || host.ends_with(".github.com")
+}
+
+/// Formats a 64-character hex SHA-256 digest as `first8...last8` for compact mobile banners.
+pub fn format_sha256_short(sha256: &str) -> String {
+    let clean = sha256.trim();
+    if clean.len() >= 20 {
+        format!("{}...{}", &clean[..8], &clean[clean.len() - 8..])
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Parses and validates the JSON payload from `https://cocursive.com/api/apk/version`
+/// (or `/apk-version.json`). Rejects untrusted URLs, non-HTTPS schemes, and malformed SHA-256
+/// hashes; returns `Ok(Some(...))` only when `version_code > current_version_code`.
+pub fn parse_apk_update_manifest(
+    raw_json: &str,
+    current_version_code: u32,
+) -> Result<Option<VerifiedApkUpdate>, String> {
+    let raw: RawApkVersionManifest = serde_json::from_str(raw_json)
+        .map_err(|e| format!("invalid update manifest JSON: {e}"))?;
+    if raw.version_code == 0 {
+        return Err("version_code must be > 0".to_string());
+    }
+
+    let clean_name: String = raw
+        .version_name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(32)
+        .collect();
+    if clean_name.is_empty() {
+        return Err("version_name cannot be empty".to_string());
+    }
+
+    let download_url = raw
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://cocursive.com/AetherMesh-Optimizer.apk")
+        .to_string();
+    if !is_trusted_update_https_url(&download_url) {
+        return Err(format!(
+            "untrusted or non-HTTPS download_url '{download_url}'"
+        ));
+    }
+
+    let github_release_url = match raw
+        .github_release_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(gh) => {
+            if !is_trusted_update_https_url(gh) {
+                return Err(format!("untrusted or non-HTTPS github_release_url '{gh}'"));
+            }
+            Some(gh.to_string())
+        }
+        None => None,
+    };
+
+    let sha256_raw = raw.sha256.unwrap_or_default();
+    let sha_first_token = sha256_raw
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(sha256_raw.trim())
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !sha_first_token.is_empty()
+        && (sha_first_token.len() != 64
+            || !sha_first_token.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("sha256 must be a valid 64-character hex digest".to_string());
+    }
+
+    let notes: String = raw
+        .notes
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(280)
+        .collect();
+
+    if raw.version_code <= current_version_code {
+        return Ok(None);
+    }
+
+    let sha256_short = format_sha256_short(&sha_first_token);
+    Ok(Some(VerifiedApkUpdate {
+        version_code: raw.version_code,
+        version_name: clean_name,
+        download_url,
+        github_release_url,
+        sha256: sha_first_token,
+        sha256_short,
+        notes,
+    }))
 }
 
 /// Outbound request body for `POST /api/apk-forge/submit`.
@@ -413,7 +590,55 @@ pub fn parse_forge_endpoint(
     })
 }
 
-/// Native HTTPS (`rustls` + `webpki-roots`) and HTTP/1.1 Forge & Miner Ledger client.
+enum ForgeTransport {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl ForgeTransport {
+    fn set_io_timeouts(&self, timeout: Duration) {
+        let tcp = match self {
+            ForgeTransport::Plain(s) => s,
+            ForgeTransport::Tls(tls) => tls.get_ref(),
+        };
+        let _ = tcp.set_read_timeout(Some(timeout));
+        let _ = tcp.set_write_timeout(Some(timeout));
+    }
+}
+
+impl Read for ForgeTransport {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            ForgeTransport::Plain(s) => s.read(buf),
+            ForgeTransport::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for ForgeTransport {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            ForgeTransport::Plain(s) => s.write(buf),
+            ForgeTransport::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            ForgeTransport::Plain(s) => s.flush(),
+            ForgeTransport::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+struct PooledForgeConn {
+    is_https: bool,
+    host: String,
+    port: u16,
+    transport: ForgeTransport,
+}
+
+/// Native HTTPS (`rustls` + `webpki-roots`) and HTTP/1.1 Keep-Alive Forge & Miner Ledger client.
 #[derive(Clone)]
 pub struct ForgeHttpClient {
     base_url: String,
@@ -422,6 +647,7 @@ pub struct ForgeHttpClient {
     worker_token: Option<String>,
     last_job_id: Option<String>,
     last_job_nonce: Option<String>,
+    pooled_conn: Arc<Mutex<Option<PooledForgeConn>>>,
 }
 
 impl fmt::Debug for ForgeHttpClient {
@@ -436,6 +662,7 @@ impl fmt::Debug for ForgeHttpClient {
             .field("negotiated_schema", &self.negotiated_schema)
             .field("worker_token_masked", &masked)
             .field("last_job_id", &self.last_job_id)
+            .field("has_pooled_conn", &self.has_pooled_connection())
             .finish()
     }
 }
@@ -451,6 +678,20 @@ impl ForgeHttpClient {
             worker_token: None,
             last_job_id: None,
             last_job_nonce: None,
+            pooled_conn: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn has_pooled_connection(&self) -> bool {
+        self.pooled_conn
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn close_pooled_connection(&self) {
+        if let Ok(mut guard) = self.pooled_conn.lock() {
+            let _ = guard.take();
         }
     }
 
@@ -558,10 +799,16 @@ impl ForgeHttpClient {
             self.negotiated_schema = NegotiatedForgeSchema::ChronoCanonical;
         }
 
+        let has_wire_telemetry = raw_val
+            .get("telemetry")
+            .map(|v| !v.is_null())
+            .unwrap_or(false);
         let mut job: ApkForgeJob = serde_json::from_value(raw_val)
             .map_err(|e| format!("schema decode error on /api/apk-forge/job: {e}"))?;
         if job.extra_fields.contains_key("use_elite_telemetry") {
             job.telemetry = job.current_elite.telemetry;
+        } else if !has_wire_telemetry {
+            job.telemetry = PolicyInputs::zero();
         }
 
         self.last_job_id = job.job_id.clone();
@@ -685,16 +932,56 @@ impl ForgeHttpClient {
 
         match json_body {
             Some(body) => format!(
-                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.1\r\n{auth_header_line}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {FORGE_USER_AGENT}\r\n{auth_header_line}Accept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
                 ep.full_path,
                 ep.host_header,
                 body.len()
             ),
             None => format!(
-                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AetherMesh-Optimizer/0.4.1\r\n{auth_header_line}Accept: application/json\r\nConnection: close\r\n\r\n",
+                "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {FORGE_USER_AGENT}\r\n{auth_header_line}Accept: application/json\r\nConnection: keep-alive\r\n\r\n",
                 ep.full_path,
                 ep.host_header
             ),
+        }
+    }
+
+    fn take_pooled_conn(&self, ep: &ParsedForgeEndpoint) -> Option<ForgeTransport> {
+        let mut guard = self.pooled_conn.lock().ok()?;
+        let cached = guard.take()?;
+        if cached.is_https == ep.is_https
+            && cached.host.eq_ignore_ascii_case(&ep.host)
+            && cached.port == ep.port
+        {
+            cached.transport.set_io_timeouts(self.timeout);
+            Some(cached.transport)
+        } else {
+            None
+        }
+    }
+
+    fn put_pooled_conn(&self, ep: &ParsedForgeEndpoint, transport: ForgeTransport) {
+        if let Ok(mut guard) = self.pooled_conn.lock() {
+            *guard = Some(PooledForgeConn {
+                is_https: ep.is_https,
+                host: ep.host.clone(),
+                port: ep.port,
+                transport,
+            });
+        }
+    }
+
+    fn connect_transport(&self, ep: &ParsedForgeEndpoint) -> Result<ForgeTransport, String> {
+        let tcp_stream = self.connect_tcp(&ep.host, ep.port)?;
+        if ep.is_https {
+            let tls_cfg = shared_tls_config()?;
+            let server_name = ServerName::try_from(ep.host.clone())
+                .map_err(|e| format!("invalid TLS SNI server name '{}': {e}", ep.host))?;
+            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
+                .map_err(|e| format!("TLS session init failed for {}: {e}", ep.host))?;
+            let tls_stream = rustls::StreamOwned::new(tls_conn, tcp_stream);
+            Ok(ForgeTransport::Tls(Box::new(tls_stream)))
+        } else {
+            Ok(ForgeTransport::Plain(tcp_stream))
         }
     }
 
@@ -708,48 +995,94 @@ impl ForgeHttpClient {
         let ep = parse_forge_endpoint(&self.base_url, path)?;
         let req = self.build_http11_request(&ep, method, json_body, include_auth);
 
-        let mut tcp_stream = self.connect_tcp(&ep.host, ep.port)?;
+        // Attempt to reuse an idle HTTP/1.1 Keep-Alive connection first, falling back to 1
+        // transparent reconnect retry if the peer/Caddy closed the idle socket.
+        if let Some(mut pooled) = self.take_pooled_conn(&ep) {
+            match exchange_http11_keepalive(&mut pooled, req.as_bytes()) {
+                Ok((status, body, can_reuse)) => {
+                    if can_reuse {
+                        self.put_pooled_conn(&ep, pooled);
+                    }
+                    return Ok((status, body));
+                }
+                Err(KeepAliveExchangeError::StaleIdleConnection(_)) => {
+                    // Peer closed idle keep-alive socket before sending any response headers;
+                    // drop `pooled` and transparently reconnect once below.
+                }
+                Err(KeepAliveExchangeError::Fatal(err)) => {
+                    return Err(err);
+                }
+            }
+        }
 
-        if ep.is_https {
-            let tls_cfg = shared_tls_config()?;
-            let server_name = ServerName::try_from(ep.host.clone())
-                .map_err(|e| format!("invalid TLS SNI server name '{}': {e}", ep.host))?;
-            let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
-                .map_err(|e| format!("TLS session init failed for {}: {e}", ep.host))?;
-            let mut tls_stream = rustls::StreamOwned::new(tls_conn, tcp_stream);
-            exchange_http11_over_stream(&mut tls_stream, req.as_bytes())
-        } else {
-            exchange_http11_over_stream(&mut tcp_stream, req.as_bytes())
+        let mut fresh = self.connect_transport(&ep)?;
+        let (status, body, can_reuse) = exchange_http11_keepalive(&mut fresh, req.as_bytes())
+            .map_err(|e| e.into_message())?;
+        if can_reuse {
+            self.put_pooled_conn(&ep, fresh);
+        }
+        Ok((status, body))
+    }
+}
+
+#[derive(Debug)]
+enum KeepAliveExchangeError {
+    StaleIdleConnection(String),
+    Fatal(String),
+}
+
+impl KeepAliveExchangeError {
+    fn into_message(self) -> String {
+        match self {
+            KeepAliveExchangeError::StaleIdleConnection(m)
+            | KeepAliveExchangeError::Fatal(m) => m,
         }
     }
 }
 
+#[cfg(test)]
 pub(crate) fn exchange_http11_over_stream<S: Read + Write>(
     stream: &mut S,
     req_bytes: &[u8],
 ) -> Result<(u16, String), String> {
+    exchange_http11_keepalive(stream, req_bytes)
+        .map(|(status, body, _)| (status, body))
+        .map_err(|e| e.into_message())
+}
+
+fn exchange_http11_keepalive<S: Read + Write>(
+    stream: &mut S,
+    req_bytes: &[u8],
+) -> Result<(u16, String, bool), KeepAliveExchangeError> {
     stream
         .write_all(req_bytes)
-        .map_err(|e| format!("HTTP write failed: {e}"))?;
+        .map_err(|e| KeepAliveExchangeError::StaleIdleConnection(format!("HTTP write failed: {e}")))?;
     stream
         .flush()
-        .map_err(|e| format!("HTTP flush failed: {e}"))?;
+        .map_err(|e| KeepAliveExchangeError::StaleIdleConnection(format!("HTTP flush failed: {e}")))?;
 
     let mut resp_bytes = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let mut header_end_idx: Option<usize> = None;
     let mut expected_content_len: Option<usize> = None;
     let mut is_chunked = false;
+    let mut is_http11 = false;
+    let mut server_sent_conn_close = false;
+    let mut saw_eof = false;
+    let mut exact_end_idx: Option<usize> = None;
 
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => {
+                saw_eof = true;
+                break;
+            }
             Ok(n) => {
                 if resp_bytes.len().saturating_add(n) > MAX_HTTP_RESPONSE_BYTES {
-                    return Err(format!(
+                    return Err(KeepAliveExchangeError::Fatal(format!(
                         "HTTP response exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
                         MAX_HTTP_RESPONSE_BYTES
-                    ));
+                    )));
                 }
                 resp_bytes.extend_from_slice(&chunk[..n]);
             }
@@ -758,9 +1091,17 @@ pub(crate) fn exchange_http11_over_stream<S: Read + Write>(
                     && header_end_idx.is_some()
                     && expected_content_len.is_none() =>
             {
+                saw_eof = true;
                 break;
             }
-            Err(e) => return Err(format!("HTTP read failed: {e}")),
+            Err(e) => {
+                let msg = format!("HTTP read failed: {e}");
+                return if resp_bytes.is_empty() {
+                    Err(KeepAliveExchangeError::StaleIdleConnection(msg))
+                } else {
+                    Err(KeepAliveExchangeError::Fatal(msg))
+                };
+            }
         }
 
         if header_end_idx.is_none() {
@@ -768,27 +1109,44 @@ pub(crate) fn exchange_http11_over_stream<S: Read + Write>(
                 let body_start = pos + 4;
                 header_end_idx = Some(body_start);
                 let hdr_txt = String::from_utf8_lossy(&resp_bytes[..pos]);
-                for line in hdr_txt.lines() {
+                let mut lines = hdr_txt.lines();
+                if let Some(status_line) = lines.next() {
+                    is_http11 = status_line
+                        .trim_start()
+                        .get(..8)
+                        .map(|p| p.eq_ignore_ascii_case("HTTP/1.1"))
+                        .unwrap_or(false);
+                }
+                for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
-                        if k.trim().eq_ignore_ascii_case("content-length") {
+                        let key = k.trim();
+                        if key.eq_ignore_ascii_case("content-length") {
                             let raw_clen = v.trim();
                             let parsed_u64 = raw_clen.parse::<u64>().map_err(|_| {
-                                format!("invalid HTTP Content-Length header '{raw_clen}'")
+                                KeepAliveExchangeError::Fatal(format!(
+                                    "invalid HTTP Content-Length header '{raw_clen}'"
+                                ))
                             })?;
                             let total_needed = (body_start as u64).saturating_add(parsed_u64);
                             if parsed_u64 > (MAX_HTTP_RESPONSE_BYTES as u64)
                                 || total_needed > (MAX_HTTP_RESPONSE_BYTES as u64)
                             {
-                                return Err(format!(
+                                return Err(KeepAliveExchangeError::Fatal(format!(
                                     "HTTP Content-Length ({parsed_u64} bytes) exceeds MAX_HTTP_RESPONSE_BYTES ({} bytes)",
                                     MAX_HTTP_RESPONSE_BYTES
-                                ));
+                                )));
                             }
                             expected_content_len = Some(parsed_u64 as usize);
-                        } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        } else if key.eq_ignore_ascii_case("transfer-encoding")
                             && v.to_ascii_lowercase().contains("chunked")
                         {
                             is_chunked = true;
+                        } else if key.eq_ignore_ascii_case("connection") {
+                            if v.split(',')
+                                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+                            {
+                                server_sent_conn_close = true;
+                            }
                         }
                     }
                 }
@@ -797,48 +1155,123 @@ pub(crate) fn exchange_http11_over_stream<S: Read + Write>(
 
         if let (Some(body_start), Some(clen)) = (header_end_idx, expected_content_len) {
             if resp_bytes.len() >= body_start + clen {
-                resp_bytes.truncate(body_start + clen);
+                exact_end_idx = Some(body_start + clen);
                 break;
             }
         } else if let Some(body_start) = header_end_idx {
-            if is_chunked && chunked_payload_complete(&resp_bytes[body_start..]) {
-                break;
+            if is_chunked {
+                if let Some(chunk_end_rel) =
+                    find_chunked_body_end(&resp_bytes[body_start..]).map_err(KeepAliveExchangeError::Fatal)?
+                {
+                    exact_end_idx = Some(body_start + chunk_end_rel);
+                    break;
+                }
             }
         }
     }
 
+    if resp_bytes.is_empty() {
+        return Err(KeepAliveExchangeError::StaleIdleConnection(
+            "HTTP keep-alive socket closed by peer before response headers".to_string(),
+        ));
+    }
+
+    let had_extra_trailing_bytes = exact_end_idx
+        .map(|end| resp_bytes.len() > end)
+        .unwrap_or(false);
+    if let Some(end) = exact_end_idx {
+        resp_bytes.truncate(end);
+    }
+
     let resp_str = String::from_utf8_lossy(&resp_bytes).into_owned();
-    let (headers, raw_body) = resp_str
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response missing header separator".to_string())?;
+    let (headers, raw_body) = resp_str.split_once("\r\n\r\n").ok_or_else(|| {
+        KeepAliveExchangeError::Fatal(
+            "malformed HTTP response missing header separator".to_string(),
+        )
+    })?;
     let status_code = headers
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
-        .ok_or_else(|| "malformed HTTP status line".to_string())?;
+        .ok_or_else(|| {
+            KeepAliveExchangeError::Fatal("malformed HTTP status line".to_string())
+        })?;
 
     let decoded_body = if is_chunked
         || headers
             .to_ascii_lowercase()
             .contains("transfer-encoding: chunked")
     {
-        decode_chunked_body(raw_body)?
+        decode_chunked_body(raw_body).map_err(KeepAliveExchangeError::Fatal)?
     } else {
+        if let Some(clen) = expected_content_len {
+            if raw_body.len() < clen {
+                return Err(KeepAliveExchangeError::Fatal(format!(
+                    "truncated HTTP response body ({} < {clen} bytes)",
+                    raw_body.len()
+                )));
+            }
+        }
         if raw_body.len() > MAX_HTTP_RESPONSE_BYTES {
-            return Err(format!(
+            return Err(KeepAliveExchangeError::Fatal(format!(
                 "HTTP response body exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
                 MAX_HTTP_RESPONSE_BYTES
-            ));
+            )));
         }
         raw_body.to_string()
     };
 
-    Ok((status_code, decoded_body))
+    let can_reuse = is_http11
+        && !server_sent_conn_close
+        && !saw_eof
+        && exact_end_idx.is_some()
+        && !had_extra_trailing_bytes;
+
+    Ok((status_code, decoded_body, can_reuse))
 }
 
-fn chunked_payload_complete(body: &[u8]) -> bool {
-    body.ends_with(b"0\r\n\r\n")
+fn find_chunked_body_end(body: &[u8]) -> Result<Option<usize>, String> {
+    let mut cursor = 0usize;
+    while cursor < body.len() {
+        let Some(rel_eol) = body[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let line_end = cursor + rel_eol;
+        let line_str = core::str::from_utf8(&body[cursor..line_end])
+            .map_err(|_| "non-ASCII HTTP chunk header".to_string())?;
+        let hex_part = line_str.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err("empty HTTP chunk length header".to_string());
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("malformed HTTP chunked length '{hex_part}'"))?;
+        if chunk_len > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!(
+                "HTTP chunked body exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
+                MAX_HTTP_RESPONSE_BYTES
+            ));
+        }
+        let data_start = line_end + 2;
+        if chunk_len == 0 {
+            if body.len() >= data_start + 2 && &body[data_start..data_start + 2] == b"\r\n" {
+                return Ok(Some(data_start + 2));
+            }
+            if let Some(tr_end) = body[data_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some(data_start + tr_end + 4));
+            }
+            return Ok(None);
+        }
+        let next_chunk = data_start.saturating_add(chunk_len).saturating_add(2);
+        if body.len() < next_chunk {
+            return Ok(None);
+        }
+        if &body[data_start + chunk_len..next_chunk] != b"\r\n" {
+            return Err("malformed HTTP chunk frame missing trailing CRLF".to_string());
+        }
+        cursor = next_chunk;
+    }
+    Ok(None)
 }
 
 fn decode_chunked_body(mut input: &str) -> Result<String, String> {

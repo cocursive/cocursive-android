@@ -75,4 +75,9 @@ object NativeBridge {
     external fun nativeRunForgeOptimizationStep(): String
 
     external fun nativeCheckpointAndShutdown(): String
+
+    external fun nativeParseUpdateManifest(
+        rawJson: String,
+        currentVersionCode: Int
+    ): String
 }

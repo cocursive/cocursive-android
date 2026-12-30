@@ -16,6 +16,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -103,6 +104,16 @@ class OptimizerForegroundService : Service() {
         private const val REQ_NOTIF_OPEN_APP = 100
         private const val REQ_NOTIF_PAUSE_MINING = 101
         private const val REQ_NOTIF_OLED_ACTION = 102
+
+        /**
+         * Adaptive wall-clock cycle floor (`5,400 ms` -> ~11.1 batches/min), staying 100% below
+         * the server's `MAX_DEVICE_REWARDED_BATCHES_PER_MIN = 12` (1 batch / 5,000 ms) sliding cap.
+         */
+        const val MIN_SUBMIT_CYCLE_INTERVAL_MS = 5_400L
+        const val MIN_CYCLE_IDLE_SLEEP_MS = 1_500L
+
+        fun computeAdaptiveCycleSleepMs(elapsedCycleMs: Long): Long =
+            maxOf(MIN_CYCLE_IDLE_SLEEP_MS, MIN_SUBMIT_CYCLE_INTERVAL_MS - elapsedCycleMs.coerceAtLeast(0L))
 
         private val serviceRunningFlag = AtomicBoolean(false)
         private val oledEnabledFlag = AtomicBoolean(false)
@@ -618,6 +629,14 @@ class OptimizerForegroundService : Service() {
             }
 
             while (running.get()) {
+                val cycleStartMs = SystemClock.elapsedRealtime()
+
+                UpdateChecker.maybeCheckFromServiceAsync(this) { _ ->
+                    if (running.get()) {
+                        updateNotification(lastNotificationTitle, lastNotificationBody)
+                    }
+                }
+
                 val batt = probeBatteryState(this)
                 val tempC = batt.tempC
                 val pct = batt.pct
@@ -693,7 +712,9 @@ class OptimizerForegroundService : Service() {
                 syncBlackOledKeepAlive(oledEnabledFlag.get() && running.get())
 
                 try {
-                    Thread.sleep(2500L)
+                    val elapsedCycleMs =
+                        (SystemClock.elapsedRealtime() - cycleStartMs).coerceAtLeast(0L)
+                    Thread.sleep(computeAdaptiveCycleSleepMs(elapsedCycleMs))
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -1013,6 +1034,14 @@ class OptimizerForegroundService : Service() {
             ).build()
         }
 
+        val pendingUpdate = UpdateChecker.loadAvailableUpdate(this)
+        val effectiveContentText = if (pendingUpdate != null) {
+            val tag = "[Update v${pendingUpdate.versionName} available - Tap to view]"
+            if (contentText.contains(tag)) contentText else "$contentText • $tag"
+        } else {
+            contentText
+        }
+
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
         } else {
@@ -1022,10 +1051,12 @@ class OptimizerForegroundService : Service() {
 
         return builder
             .setContentTitle(titleText)
-            .setContentText(contentText)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentText(effectiveContentText)
+            .setStyle(Notification.BigTextStyle().bigText(effectiveContentText))
+            .setSmallIcon(R.drawable.ic_stat_cocursive)
             .setContentIntent(openPi)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(pauseAction)
             .addAction(oledAction)
             .build()

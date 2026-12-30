@@ -481,6 +481,9 @@ fn run_live_forge_daemon(
         iter += 1;
         match client.fetch_job() {
             Ok(job) => {
+                let eff_telem = job.effective_telemetry();
+                synth.observe_incumbent_elite(&job.current_elite);
+                synth.observe_job_telemetry(job.weakest_cell, Some(job.telemetry));
                 synth.ingest_failed_hypotheses(&job.recent_failed_hypotheses);
                 let target = job.weakest_cell;
                 let mut best_candidate: Option<(PolicyProgram, f32)> = None;
@@ -491,7 +494,7 @@ fn run_live_forge_daemon(
                         continue;
                     }
                     if let Ok(ev) =
-                        evaluate_local_anchor_guard(&bundle.program, target, &job.telemetry)
+                        evaluate_local_anchor_guard(&bundle.program, target, &eff_telem)
                     {
                         let beats_incumbent =
                             ev.effective_tokens_per_sec > job.current_elite.effective_tokens_per_sec;

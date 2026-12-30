@@ -1,4 +1,5 @@
 // /android-app/app/build.gradle.kts
+import java.io.File
 import java.util.Properties
 
 plugins {
@@ -6,12 +7,43 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val keystorePropsFile = rootProject.file("keystore.properties")
+val keystorePropsRelPath = providers.gradleProperty("keystorePropertiesFile")
+    .orNull
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: "keystore.properties"
+val keystorePropsFile = rootProject.file(keystorePropsRelPath)
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) {
         keystorePropsFile.inputStream().use { load(it) }
     }
 }
+
+val propStorePath = keystoreProps.getProperty("storeFile")?.trim().orEmpty()
+val propStoreFile = if (propStorePath.isNotEmpty()) rootProject.file(propStorePath) else null
+
+val envStorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val envStoreFile = if (envStorePath.isNotEmpty()) File(envStorePath) else null
+
+val resolvedStoreFile: File? = when {
+    propStoreFile != null && propStoreFile.exists() -> propStoreFile
+    envStoreFile != null && envStoreFile.exists() -> envStoreFile
+    else -> null
+}
+val resolvedStorePassword: String? = keystoreProps.getProperty("storePassword")?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim()?.takeIf { it.isNotEmpty() }
+val resolvedKeyAlias: String? = keystoreProps.getProperty("keyAlias")?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: System.getenv("ANDROID_KEY_ALIAS")?.trim()?.takeIf { it.isNotEmpty() }
+val resolvedKeyPassword: String? = keystoreProps.getProperty("keyPassword")?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: System.getenv("ANDROID_KEY_PASSWORD")?.trim()?.takeIf { it.isNotEmpty() }
+
+val hasReleaseSigning = resolvedStoreFile != null &&
+    !resolvedStorePassword.isNullOrEmpty() &&
+    !resolvedKeyAlias.isNullOrEmpty() &&
+    !resolvedKeyPassword.isNullOrEmpty()
 
 android {
     namespace = "io.aethermesh.optimizer"
@@ -22,8 +54,8 @@ android {
         applicationId = "io.aethermesh.optimizer"
         minSdk = 23
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.4.2"
+        versionCode = 9
+        versionName = "0.4.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -31,16 +63,16 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            val ksPath = keystoreProps.getProperty("storeFile")?.trim()
-            require(!ksPath.isNullOrBlank()) { "Missing storeFile in keystore.properties" }
-            storeFile = rootProject.file(ksPath)
-            storePassword = keystoreProps.getProperty("storePassword")?.trim()
-            keyAlias = keystoreProps.getProperty("keyAlias")?.trim()
-            keyPassword = keystoreProps.getProperty("keyPassword")?.trim()
-            enableV1Signing = true
-            enableV2Signing = true
-            enableV3Signing = true
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = resolvedStoreFile
+                storePassword = resolvedStorePassword
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
         }
     }
 
@@ -52,7 +84,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
         debug {
             isMinifyEnabled = false

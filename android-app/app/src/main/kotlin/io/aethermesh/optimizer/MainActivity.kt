@@ -4,6 +4,7 @@ package io.aethermesh.optimizer
 import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -47,6 +49,14 @@ class MainActivity : Activity() {
             Regex("(?<![A-Za-z0-9])([A-Za-z0-9]{6})(?![A-Za-z0-9])")
         private val URL_STRIP_REGEX = Regex("https?://\\S+")
     }
+
+    // Optional Top Update Notification Card (shown only when version_code > currentVersionCode)
+    private lateinit var updateBannerCard: LinearLayout
+    private lateinit var updateBannerTitle: TextView
+    private lateinit var updateBannerNotes: TextView
+    private lateinit var updateShaBadge: TextView
+    private lateinit var updateDownloadButton: Button
+    private lateinit var updateGithubButton: Button
 
     // Zone 1: Hero Card views (Status + Live Ŧ Balance + 1-Tap Morphing Primary CTA + OLED Saver)
     private lateinit var heroCard: LinearLayout
@@ -127,6 +137,9 @@ class MainActivity : Activity() {
                 OptimizerForegroundService.ACTION_OLED_STATE_CHANGED -> {
                     renderFromSnapshotAndPayload(null, pushNewSampleFromBroadcast = false)
                 }
+                UpdateChecker.ACTION_UPDATE_STATE_CHANGED -> {
+                    refreshUpdateBanner()
+                }
             }
         }
     }
@@ -138,6 +151,7 @@ class MainActivity : Activity() {
             File(applicationInfo.sourceDir).length().toDouble() / 1_000_000.0
         }.getOrDefault(0.0)
         OptimizerForegroundService.loadMinerCredentials(this)
+        UpdateChecker.checkAtAppStartupAsync(this)
 
         val dp = resources.displayMetrics.density
         val padOuter = (14f * dp).toInt()
@@ -169,7 +183,7 @@ class MainActivity : Activity() {
         }
 
         val versionPill = TextView(this).apply {
-            text = "v0.4.2"
+            text = "v${UpdateChecker.currentVersionName(this@MainActivity)}"
             textSize = 11f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#5CE1E6"))
@@ -187,6 +201,100 @@ class MainActivity : Activity() {
             setTextColor(Color.parseColor("#8C9DB3"))
             setPadding(0, (2f * dp).toInt(), 0, (10f * dp).toInt())
         }
+
+        // =========================================================================
+        // TOP UPDATE BANNER CARD (Hidden unless version_code > currentVersionCode)
+        // =========================================================================
+        updateBannerCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = createCardDrawable("#102233", "#5CE1E6", 10f * dp)
+            val p = (12f * dp).toInt()
+            setPadding(p, (11f * dp).toInt(), p, p)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = sectionGap
+            }
+        }
+
+        updateBannerTitle = TextView(this).apply {
+            text = "⬆  UPDATE AVAILABLE"
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#5CE1E6"))
+        }
+
+        updateBannerNotes = TextView(this).apply {
+            text = ""
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT
+            setTextColor(Color.parseColor("#DCE7F5"))
+            maxLines = 4
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, (4f * dp).toInt(), 0, (8f * dp).toInt())
+        }
+
+        updateShaBadge = TextView(this).apply {
+            text = ""
+            textSize = 10.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FFD166"))
+            background = createCardDrawable("#09131F", "#2B435E", 6f * dp)
+            val padH = (9f * dp).toInt()
+            val padV = (6f * dp).toInt()
+            setPadding(padH, padV, padH, padV)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = (9f * dp).toInt()
+            }
+        }
+
+        val updateButtonsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        updateDownloadButton = Button(this).apply {
+            text = "Download Update (APK)"
+            isAllCaps = false
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            minHeight = (40f * dp).toInt()
+            setTextColor(Color.parseColor("#04131A"))
+            background = createCardDrawable("#5CE1E6", "#84F2F6", 7f * dp)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        updateGithubButton = Button(this).apply {
+            text = "GitHub Release"
+            isAllCaps = false
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            minHeight = (40f * dp).toInt()
+            setTextColor(Color.parseColor("#D6E3F2"))
+            background = createCardDrawable("#162538", "#355070", 7f * dp)
+            visibility = View.GONE
+            setPadding((12f * dp).toInt(), 0, (12f * dp).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = (8f * dp).toInt()
+            }
+        }
+
+        updateButtonsRow.addView(updateDownloadButton)
+        updateButtonsRow.addView(updateGithubButton)
+
+        updateBannerCard.addView(updateBannerTitle)
+        updateBannerCard.addView(updateBannerNotes)
+        updateBannerCard.addView(updateShaBadge)
+        updateBannerCard.addView(updateButtonsRow)
 
         // =========================================================================
         // ZONE 1: TOP HERO CARD (Status + Live Ŧ Balance + 1-Tap CTA + OLED Saver)
@@ -733,6 +841,7 @@ class MainActivity : Activity() {
 
         container.addView(topHeaderRow)
         container.addView(subtitleView)
+        container.addView(updateBannerCard)
         container.addView(heroCard)
         container.addView(pairingCard)
         container.addView(kpiGrid)
@@ -749,12 +858,15 @@ class MainActivity : Activity() {
         val filter = IntentFilter().apply {
             addAction(OptimizerForegroundService.ACTION_STATUS_BROADCAST)
             addAction(OptimizerForegroundService.ACTION_OLED_STATE_CHANGED)
+            addAction(UpdateChecker.ACTION_UPDATE_STATE_CHANGED)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(dashboardReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
             registerReceiver(dashboardReceiver, filter)
         }
+
+        refreshUpdateBanner()
 
         val creds = OptimizerForegroundService.loadMinerCredentials(this)
         val snap = OptimizerForegroundService.readSnapshot()
@@ -1320,6 +1432,65 @@ class MainActivity : Activity() {
         if (!rawPayload.isNullOrBlank()) {
             telemetryTraceView.text = rawPayload
         }
+    }
+
+    private fun refreshUpdateBanner() {
+        if (!::updateBannerCard.isInitialized) return
+        val upd = UpdateChecker.loadAvailableUpdate(this)
+        if (upd == null) {
+            updateBannerCard.visibility = View.GONE
+            return
+        }
+
+        updateBannerCard.visibility = View.VISIBLE
+        updateBannerTitle.text = "⬆  UPDATE AVAILABLE  •  v${upd.versionName}"
+        updateBannerNotes.text = upd.notes.ifBlank {
+            "A new signed CoCursive Miner APK (v${upd.versionName}) is ready for download."
+        }
+
+        if (upd.sha256.isNotBlank()) {
+            val defaultLabel = "SHA-256: ${upd.sha256Short}   [Tap to copy full hash]"
+            updateShaBadge.text = defaultLabel
+            updateShaBadge.visibility = View.VISIBLE
+            updateShaBadge.setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("APK SHA-256", upd.sha256))
+                updateShaBadge.text = "✓ Copied full SHA-256 (${upd.sha256Short})"
+                mainHandler.postDelayed({
+                    if (::updateShaBadge.isInitialized && updateShaBadge.visibility == View.VISIBLE) {
+                        updateShaBadge.text = defaultLabel
+                    }
+                }, 3_000L)
+            }
+        } else {
+            updateShaBadge.visibility = View.GONE
+            updateShaBadge.setOnClickListener(null)
+        }
+
+        updateDownloadButton.setOnClickListener {
+            openVerifiedHttpsUpdateUrl(upd.downloadUrl)
+        }
+
+        val ghUrl = upd.githubReleaseUrl
+        if (!ghUrl.isNullOrBlank() && UpdateChecker.isTrustedUpdateHttpsUrl(ghUrl)) {
+            updateGithubButton.visibility = View.VISIBLE
+            updateGithubButton.setOnClickListener {
+                openVerifiedHttpsUpdateUrl(ghUrl)
+            }
+        } else {
+            updateGithubButton.visibility = View.GONE
+            updateGithubButton.setOnClickListener(null)
+        }
+    }
+
+    private fun openVerifiedHttpsUpdateUrl(url: String) {
+        if (!UpdateChecker.isTrustedUpdateHttpsUrl(url)) return
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        if (!uri.scheme.equals("https", ignoreCase = true)) return
+        val viewIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        runCatching { startActivity(viewIntent) }
     }
 
     private fun extractCompactHost(url: String): String =

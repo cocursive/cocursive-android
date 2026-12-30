@@ -1,14 +1,33 @@
+# Rust build artifacts
 /target
+
+# Android / Gradle build & IDE directories
 /android-app/.gradle
+/android-app/.kotlin
 /android-app/build
 /android-app/app/build
-/android-app/local.properties
+.gradle/
+.idea/
 *.iml
+
+# Compiled native JNI binaries & packaged APKs/bundles (rebuilt deterministically via cargo-ndk & Gradle)
+*.so
+android-app/app/src/main/jniLibs/**/*.so
 *.apk
 *.aab
-*.so
+*.ap_
+*.dex
 
+# Signing keys & local environment configuration (NEVER commit secrets)
 *.jks
+*.keystore
 keystore.properties
+android-app/keystore.properties
+!keystore.properties.example
+!android-app/keystore.properties.example
 local.properties
+android-app/local.properties
 
+# OS metadata
+.DS_Store
+Thumbs.db

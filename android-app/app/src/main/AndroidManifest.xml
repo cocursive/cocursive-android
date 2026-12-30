@@ -1,21 +1,33 @@
 <!-- /android-app/app/src/main/AndroidManifest.xml -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- HTTPS communication with cocursive.com & local loopback/LAN Policy VM ring sockets -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Optional local Wi-Fi UDP peer beacon discovery (MulticastLock in OptimizerForegroundService) -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Partial CPU wake lock while the user-started Foreground Service is actively synthesizing -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- User-visible Foreground Service permissions (Android 9..16; avoids 6-hour dataSync crash) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Android 13+ notification shade display for live thermal/rate telemetry & Pause/OLED controls -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!--
+        Security & Audit Note:
+        Intentionally requests ZERO dangerous privacy or self-install permissions
+        (NO REQUEST_INSTALL_PACKAGES, NO RECEIVE_BOOT_COMPLETED, NO location/storage/camera/mic/contacts).
+    -->
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="CoCursive Miner"
-        android:supportsRtl="true"
-        android:usesCleartextTraffic="true">
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true">
 
         <activity
             android:name=".MainActivity"

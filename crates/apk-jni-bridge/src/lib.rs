@@ -10,7 +10,8 @@ use apk_policy_synthesizer::evolutionary_dsl::{
     evaluate_local_anchor_guard, CollaborativePolicySynthesizer, RING_BENCHMARK_SEED,
 };
 use apk_policy_synthesizer::forge_client::{
-    mask_worker_token, normalize_forge_base_url, ForgeHttpClient, COMPUTE_TOKEN_SYMBOL,
+    mask_worker_token, normalize_forge_base_url, parse_apk_update_manifest, ForgeHttpClient,
+    COMPUTE_TOKEN_SYMBOL,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -49,6 +50,7 @@ struct NativeEngineState {
     device_earned_micro: u64,
     verified_batches: u64,
     last_reward_minted_micro: u64,
+    forge_client: ForgeHttpClient,
     synthesizer: CollaborativePolicySynthesizer,
     checkpoints_saved: u64,
     proposals_evaluated: u64,
@@ -233,7 +235,8 @@ pub fn set_worker_token_json(
     let linked = clean_tok.is_some();
 
     if let Some(engine) = guard_lock.as_mut() {
-        engine.worker_token = clean_tok;
+        engine.worker_token = clean_tok.clone();
+        engine.forge_client.set_worker_token(clean_tok);
         if linked {
             engine.account_handle = normalize_opt_token(Some(account_handle.to_string()));
             engine.device_id = normalize_opt_token(Some(device_id.to_string()));
@@ -312,6 +315,8 @@ pub fn init_ring_node_json(config_json: &str) -> String {
     });
 
     let synth_seed = derive_runtime_synthesizer_seed(&cfg.node_id);
+    let forge_client = ForgeHttpClient::new(normalized_server_url.clone())
+        .with_worker_token(clean_worker_tok.clone());
 
     if let Ok(mut slot) = state_lock().lock() {
         *slot = Some(NativeEngineState {
@@ -325,6 +330,7 @@ pub fn init_ring_node_json(config_json: &str) -> String {
             device_earned_micro: 0,
             verified_batches: 0,
             last_reward_minted_micro: 0,
+            forge_client,
             synthesizer: CollaborativePolicySynthesizer::new(synth_seed),
             checkpoints_saved: 0,
             proposals_evaluated: 0,
@@ -345,7 +351,12 @@ pub fn update_runtime_config_json(server_url: &str, display_is_oled: bool) -> St
     };
 
     if !server_url.trim().is_empty() {
-        engine.server_url = normalize_forge_base_url(server_url);
+        let next_url = normalize_forge_base_url(server_url);
+        if next_url != engine.server_url {
+            engine.server_url = next_url.clone();
+            engine.forge_client =
+                ForgeHttpClient::new(next_url).with_worker_token(engine.worker_token.clone());
+        }
     }
     engine.guard.display_panel = if display_is_oled {
         DisplayPanelType::Oled
@@ -440,11 +451,9 @@ pub fn run_forge_optimization_step_json() -> String {
         .to_string();
     }
 
-    let mut client = ForgeHttpClient::new(engine.server_url.clone())
-        .with_worker_token(engine.worker_token.clone());
-    let active_url = client.base_url().to_string();
-    let masked_tok = client.masked_worker_token();
-    let is_linked = client.has_worker_token();
+    let active_url = engine.forge_client.base_url().to_string();
+    let masked_tok = engine.forge_client.masked_worker_token();
+    let is_linked = engine.forge_client.has_worker_token();
 
     let (
         target_cell,
@@ -455,11 +464,15 @@ pub fn run_forge_optimization_step_json() -> String {
         job_id_opt,
         incumbent_program_opt,
         job_telemetry_opt,
-    ) = match client.fetch_job() {
+    ) = match engine.forge_client.fetch_job() {
         Ok(job) => {
+            let eff_telem = job.effective_telemetry();
             engine
                 .synthesizer
                 .observe_incumbent_elite(&job.current_elite);
+            engine
+                .synthesizer
+                .observe_job_telemetry(job.weakest_cell, Some(job.telemetry));
             engine
                 .synthesizer
                 .ingest_failed_hypotheses(&job.recent_failed_hypotheses);
@@ -472,7 +485,7 @@ pub fn run_forge_optimization_step_json() -> String {
                 has_challenge,
                 job.job_id.clone(),
                 Some(job.current_elite.program),
-                Some(job.telemetry),
+                Some(eff_telem),
             )
         }
         Err(err) => (None, 0.0, false, Some(err), false, None, None, None),
@@ -554,7 +567,10 @@ pub fn run_forge_optimization_step_json() -> String {
                     if distinct_from_incumbent
                         && (beats_incumbent || is_linked || has_pouc_challenge)
                     {
-                        match client.submit_winning_policy(bundle.target_cell, &bundle.program) {
+                        match engine
+                            .forge_client
+                            .submit_winning_policy(bundle.target_cell, &bundle.program)
+                        {
                             Ok(sub) => {
                                 if sub.promoted {
                                     promoted_on_server = true;
@@ -584,7 +600,7 @@ pub fn run_forge_optimization_step_json() -> String {
 
             // Periodically sync authoritative balance & per-device stats every 6 ticks when linked.
             if is_linked && forge_online && (engine.proposals_evaluated % 6 == 1) {
-                if let Ok(st) = client.fetch_worker_status() {
+                if let Ok(st) = engine.forge_client.fetch_worker_status() {
                     engine.account_handle = Some(st.account_handle);
                     engine.device_id = Some(st.device_id);
                     engine.account_balance_micro = st.account_balance_micro;
@@ -648,6 +664,7 @@ pub fn checkpoint_and_shutdown_json() -> String {
         return serde_json::json!({"ok": false, "error": "mutex poisoned"}).to_string();
     };
     if let Some(mut engine) = guard_lock.take() {
+        engine.forge_client.close_pooled_connection();
         engine.checkpoints_saved += 1;
         let ckpt_path = engine.vault_dir.join("fgs_checkpoint.json");
         let ckpt_body = serde_json::json!({
@@ -781,6 +798,51 @@ pub unsafe extern "system" fn Java_io_aethermesh_optimizer_NativeBridge_nativeRu
 ) -> JString {
     let result = std::panic::catch_unwind(run_forge_optimization_step_json)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"JNI panic caught\"}".to_string());
+    rust_to_jstring(env, &result)
+}
+
+/// Pure-Rust core backing `nativeParseUpdateManifest` for `UpdateChecker.kt`.
+pub fn parse_update_manifest_json(raw_json: &str, current_version_code: i32) -> String {
+    let cur_u32 = current_version_code.max(0) as u32;
+    match parse_apk_update_manifest(raw_json, cur_u32) {
+        Ok(Some(upd)) => serde_json::json!({
+            "ok": true,
+            "update_available": true,
+            "version_code": upd.version_code,
+            "version_name": upd.version_name,
+            "download_url": upd.download_url,
+            "github_release_url": upd.github_release_url,
+            "sha256": upd.sha256,
+            "sha256_short": upd.sha256_short,
+            "notes": upd.notes,
+        })
+        .to_string(),
+        Ok(None) => serde_json::json!({
+            "ok": true,
+            "update_available": false,
+        })
+        .to_string(),
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "update_available": false,
+            "error": e,
+        })
+        .to_string(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_io_aethermesh_optimizer_NativeBridge_nativeParseUpdateManifest(
+    env: *mut JNIEnv,
+    _class: JClass,
+    raw_json: JString,
+    current_version_code: JInt,
+) -> JString {
+    let result = std::panic::catch_unwind(|| {
+        let json_str = jstring_to_rust(env, raw_json).unwrap_or_default();
+        parse_update_manifest_json(&json_str, current_version_code)
+    })
+    .unwrap_or_else(|_| "{\"ok\":false,\"update_available\":false,\"error\":\"JNI panic caught\"}".to_string());
     rust_to_jstring(env, &result)
 }
 
@@ -971,6 +1033,28 @@ mod tests {
             );
             let ckpt_out = *Box::from_raw(ckpt_jstr as *mut String);
             assert!(ckpt_out.contains("\"checkpointed\":true"));
+
+            let upd_manifest = serde_json::json!({
+                "version_code": 10,
+                "version_name": "0.4.5",
+                "download_url": "https://cocursive.com/AetherMesh-Optimizer.apk",
+                "github_release_url": "https://github.com/cocursive/aethermesh-optimizer/releases/tag/v0.4.5",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "notes": "Test JNI update parser"
+            })
+            .to_string();
+            let upd_box = Box::into_raw(Box::new(upd_manifest)) as JString;
+            let parsed_upd_jstr =
+                Java_io_aethermesh_optimizer_NativeBridge_nativeParseUpdateManifest(
+                    &mut env_ptr,
+                    core::ptr::null_mut(),
+                    upd_box,
+                    9,
+                );
+            let parsed_upd_out = *Box::from_raw(parsed_upd_jstr as *mut String);
+            let _ = Box::from_raw(upd_box as *mut String);
+            assert!(parsed_upd_out.contains("\"update_available\":true"));
+            assert!(parsed_upd_out.contains("\"version_code\":10"));
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
