@@ -1,4 +1,4 @@
-# CoCursive / AetherMesh Optimizer — Android NDK (`v0.4.4`)
+# CoCursive / AetherMesh Optimizer — Android NDK (`v0.4.5`)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE)
 [![Android API](https://img.shields.io/badge/Android-6.0--16%20(API%2023--35)-3DDC84.svg)](android-app/app/build.gradle.kts)
@@ -17,7 +17,7 @@ When the user taps **Start Phone Mining**, `OptimizerForegroundService` runs a t
 1. **Pulls Current Bottleneck Network Regime (`GET /api/apk-forge/job`)**:
    - Retrieves the weakest of the 4 distributed inference transport regimes (`LocalLanFiber`, `RegionalCellular`, `TranscontinentalMobile`, `ConstrainedUpload`), live network telemetry (`rtt_ms`, `jitter_ms`, `upload_mbps`, `free_ram_mb`, `ema_accept_rate`), the incumbent Policy VM program, and recent failed hypotheses over TLS (`rustls` + HTTP/1.1 Keep-Alive).
 2. **Synthesizes & Prunes Candidate Policy VM Bytecode (`crates/apk-policy-synthesizer`)**:
-   - Uses grammar-constrained AST token decoding (`crates/apk-mmap-coder`), Tabu failure-archive repulsion, finite-difference surrogate sensitivity probing on live telemetry, and backward register-liveness dead-store pruning (`r5..r9, r15` scratch and `r10..r14` output overwrites).
+   - Uses deterministic synthetic `Q4_0` flash-partition token seeding and a 2-node `127.0.0.1` loopback Canary sandbox (`crates/apk-mmap-coder` — a bounded-RAM synthetic PRNG `64`-dim flash-window fixture, **not** trained LLM weights or multi-phone Wi-Fi inference), coupled with `NegativeConstraintFilter` failure masking, Tabu failure-archive repulsion, finite-difference surrogate sensitivity probing on live telemetry, and backward register-liveness dead-store pruning (`r5..r9, r15` scratch and `r10..r14` output overwrites).
    - Explores adaptive `{4, 6, 8}`-bit quantization and sign-coherent error-feedback decay `error_beta` in `[0.10, 0.88]`, metronome tick scheduling (`80..450 ms`), speculative Sequoia tree lookahead (`2..27` nodes), and GGPO rollback thresholds.
 3. **Verifies Locally Against the 4-Hop Sign-Coherent FWHT Anchor Guard**:
    - Simulates 4-hop `25x` outlier activation compression using Radix-4 dyadic FWHT + IEEE-754 `f16` block scales + sign-coherent error feedback (`w = |x| / (|x| + 1.25 * |x - prev| + 1e-7)` on sign-preserving steps, `0.0` on sign flips), requiring `cosine_similarity >= 0.965` (`IMMUTABLE_ANCHOR_MIN_COSINE`) within `<= 150` VM steps and `< 64 MB` Canary sandbox memory.
@@ -25,7 +25,7 @@ When the user taps **Start Phone Mining**, `OptimizerForegroundService` runs a t
    - Submits distinct Anchor-verified `PolicyProgram` JSON payloads over HTTPS to `cocursive.com`. If the user optionally linked a 6-character pairing code (`XXX-XXX`), the device authenticates with a scoped `ccw_...` (`MINE_ONLY`) bearer token to credit CoCursive Compute Tokens (`Ŧ`) to their account.
 5. **Enforces Strict Hardware & Battery Safety (`crates/apk-hardware-guard`)**:
    - Automatically pauses compute whenever battery temperature reaches **`>= 37.5°C`** and waits until cooling to **`<= 34.0°C`** before resuming.
-   - Includes an optional burn-in-safe `#000000` OLED keep-alive screen (`BlackOledKeepAliveActivity`) with 20-second 9-anchor pixel shifting.
+   - Includes an optional burn-in-safe `#000000` OLED keep-alive screen (`BlackOledKeepAliveActivity`) with 20-second 9-anchor pixel shifting, gated by Rust's `enable_black_oled_activity` hardware/thermal supervisor (automatically dismissed during `>= 37.5°C` thermal cooldown and disabled on IPS LCD / non-OLED-eligible devices).
 
 ---
 
@@ -33,7 +33,7 @@ When the user taps **Start Phone Mining**, `OptimizerForegroundService` runs a t
 
 - **NO Cryptocurrency / PoW Hashing**: Does not run SHA-256/RandomX/Ethash/blockchain hashing or connect to crypto mining pools. Every cycle synthesizes and evaluates real transport control policies for distributed LLM split-inference.
 - **NO Arbitrary Code Execution**: Never downloads or executes native `.so` binaries, DEX classes, shell scripts, or Wasm modules from the internet. Network payloads are strictly JSON data structures evaluated inside a fixed 13-opcode, 16-register `f32` interpreter capped at 150 steps.
-- **NO Self-Updating / Silent APK Installation**: Does **not** request `REQUEST_INSTALL_PACKAGES`. Version checks (`UpdateChecker.kt`) only read a small JSON metadata endpoint over HTTPS and display a UI banner with the SHA-256 checksum and a browser link (`https://cocursive.com` or `https://github.com`).
+- **NO Self-Updating / Silent APK Installation**: Does **not** request `REQUEST_INSTALL_PACKAGES`. Version checks (`UpdateChecker.kt`) only read a small JSON metadata endpoint over HTTPS, require a valid 64-character hex `sha256` digest, and display a UI banner with a browser link strictly restricted to `https://cocursive.com` (`*.cocursive.com`) or `https://github.com/cocursive/`.
 - **NO Background Boot Persistence**: Does **not** request `RECEIVE_BOOT_COMPLETED`. The service runs **only** when explicitly started by the user and stops immediately when **Pause** is tapped in the app or notification shade.
 - **NO Access to Personal Data or Sensors**: Zero access to contacts, SMS, call logs, GPS/location, photos/files, microphone, camera, device IMEI/serial, or advertising IDs.
 - **NO Third-Party Telemetry / Tracking SDKs**: Zero Firebase, Google Play Services, Crashlytics, Facebook, or analytics dependencies.
@@ -44,12 +44,13 @@ When the user taps **Start Phone Mining**, `OptimizerForegroundService` runs a t
 
 ```text
 .
-├── Cargo.toml                         # Rust workspace (v0.4.4, MIT OR Apache-2.0)
+├── Cargo.toml                         # Rust workspace (v0.4.5, MIT OR Apache-2.0)
+├── rust-toolchain.toml                # Pinned Rust 1.101.0 toolchain & Android NDK targets
 ├── crates/
 │   ├── apk-hardware-guard/            # /proc/meminfo LMKD RAM budget, cpuset pinning & 37.5°C/34.0°C thermal hysteresis
-│   ├── apk-mmap-coder/                # Flash-windowed GGUF Q4_0xQ8_0 scorer & loopback/LAN collaborative Canary ring
+│   ├── apk-mmap-coder/                # Synthetic 64d Q4_0xQ8_0 flash-window fixture & 127.0.0.1 loopback Canary sandbox
 │   ├── apk-policy-synthesizer/        # 13-opcode Policy VM, sign-coherent FWHT verifier, evolutionary DSL & rustls client
-│   ├── apk-jni-bridge/                # Panic-guarded C-ABI JNI bridge compiled to libapk_jni_bridge.so
+│   ├── apk-jni-bridge/                # Lock-decoupled, UTF-16/MUTF-8 panic-guarded C-ABI JNI bridge
 │   └── apk-ring-cli/                  # Desktop CLI test harness (--bench-ring & --self-test-forge)
 ├── android-app/
 │   ├── app/build.gradle.kts           # Zero-dependency Android SDK build (minSdk 23, targetSdk 35, 16 KB NDK alignment)
@@ -78,7 +79,7 @@ Every single `<uses-permission>` declared in [`AndroidManifest.xml`](android-app
 | :--- | :--- | :--- |
 | `android.permission.INTERNET` | Normal | HTTPS JSON communication (`GET /api/apk-forge/job`, `POST /api/apk-forge/submit`, `/api/miner/*`, `/api/apk/version`) with `https://cocursive.com` + local `127.0.0.1` Canary ring sockets (`forge_client.rs`, `UpdateChecker.kt`, `lan_ring.rs`). |
 | `android.permission.ACCESS_WIFI_STATE` | Normal | Required alongside `WifiManager` service access on Android OEM builds for local LAN ring mode (`OptimizerForegroundService.kt`). |
-| `android.permission.CHANGE_WIFI_MULTICAST_STATE` | Normal | Acquires `WifiManager.MulticastLock` (`AetherMesh::LanDiscoveryMulticast`) while the Foreground Service is active so optional local Wi-Fi UDP peer discovery (`239.255.77.88:47888` in `lan_ring.rs`) is not dropped by radio power-saving filters. |
+| `android.permission.CHANGE_WIFI_MULTICAST_STATE` | Normal | Reserved solely for scoped UDP peer beacon scans (`withScopedUdpDiscoveryMulticastLock`); **`MulticastLock` is never held during normal 24/7 mining** to preserve Wi-Fi hardware packet filtering and battery life (`OptimizerForegroundService.kt`). |
 | `android.permission.WAKE_LOCK` | Normal | Acquires `PowerManager.PARTIAL_WAKE_LOCK` (`AetherMesh::RingCpuLock`) strictly while the user-started Foreground Service is running so Policy VM synthesis continues with the screen off or in OLED Saver mode (`OptimizerForegroundService.kt`). Released immediately on **Pause** / `onDestroy()`. |
 | `android.permission.FOREGROUND_SERVICE` | Normal | Required on Android 9+ (API 28+) to run a user-visible ongoing Foreground Service with an immediate **Pause** action in the notification shade. |
 | `android.permission.FOREGROUND_SERVICE_SPECIAL_USE` | Normal | **Android 14/15/16 Compliance**: Android 15+ enforces a hard 6-hour OS termination crash on `dataSync` foreground services. Continuous user-initiated distributed compute nodes that do not fit media/camera/location categories must declare `specialUse` with `<property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" ... />` and handle `Service.onTimeout()`. |

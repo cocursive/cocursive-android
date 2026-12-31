@@ -20,12 +20,12 @@ pub const DEFAULT_MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 88);
 /// Default UDP discovery port.
 pub const DEFAULT_DISCOVERY_PORT: u16 = 47888;
 
-/// Dynamic role assigned to each phone in the 2-4 node heterogeneous LAN ring.
+/// Dynamic role assigned to each simulated loopback or LAN stage node in the 2-4 node ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RingNodeRole {
-    /// 4-8 GB RAM Phone(s): host 60-85% of `Qwen2.5-Coder` layers + syntax-guided DSL token sampler.
+    /// 4-8 GB RAM Anchor tier: hosts 60-85% of synthetic `Q4_0` blocks + grammar-masked AST seed sampler.
     HeavyCoderAnchor,
-    /// 1-2 GB RAM Phone(s): host 1-4 lightweight flash-`mmap` layers + mandatory 64 MB Canary Judge.
+    /// 1-2 GB RAM Edge tier: hosts 1-4 lightweight flash-windowed blocks + mandatory 64 MB Canary Judge.
     EdgeSliceCanaryJudge,
 }
 
@@ -780,9 +780,9 @@ fn stabilize_inter_stage_activation(act: &mut [f32], stage_end_layer: usize) {
     }
 }
 
-/// High-level coordinator driving distributed `Qwen2.5-Coder` layer forward passes,
-/// 6-way split `lm_head` 64-byte Top-8 token scoring, and mandatory 1-2 GB Canary verification
-/// across 2-4 live TCP phone nodes using persistent pooled `TCP_NODELAY` streams.
+/// High-level coordinator driving synthetic `Q4_0` flash-windowed stage passes,
+/// 6-way split 64-byte Top-8 partition scoring, and mandatory 64 MB Canary sandbox verification
+/// across 2-4 loopback or LAN TCP worker nodes using persistent pooled `TCP_NODELAY` streams.
 pub struct CollaborativeLanRing {
     pub plan: AsymmetricRingPlan,
     anchor_vault: GgufFlashVault,

@@ -15,10 +15,14 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -117,7 +121,17 @@ class OptimizerForegroundService : Service() {
 
         private val serviceRunningFlag = AtomicBoolean(false)
         private val oledEnabledFlag = AtomicBoolean(false)
+        private val oledAllowedByGuardFlag = AtomicBoolean(false)
+        private val oledGuardEvaluatedFlag = AtomicBoolean(false)
         private val activeServerUrlRef = AtomicReference("https://cocursive.com")
+
+        /**
+         * Single-threaded background control executor ensuring `NativeBridge` JNI calls
+         * NEVER execute on the Android Main Thread (`[F-04]` ANR prevention).
+         */
+        private val jniControlExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "cocursive-jni-control").apply { isDaemon = true }
+        }
 
         private val telemetryLock = Any()
         private var forgeLinkStateVar: String = "IDLE"
@@ -152,6 +166,9 @@ class OptimizerForegroundService : Service() {
         fun isServiceRunning(): Boolean = serviceRunningFlag.get()
 
         fun isOledEnabled(): Boolean = oledEnabledFlag.get()
+
+        fun isBlackOledAllowedByGuard(): Boolean =
+            if (oledGuardEvaluatedFlag.get()) oledAllowedByGuardFlag.get() else true
 
         fun defaultDeviceNodeId(): String =
             "${Build.MODEL.replace(' ', '_')}_${Build.SUPPORTED_ABIS.firstOrNull() ?: "arm"}"
@@ -302,7 +319,9 @@ class OptimizerForegroundService : Service() {
                 }
                 runCatching { context.startService(svcIntent) }
             } else if (NativeBridge.isNativeLoaded()) {
-                runCatching { NativeBridge.nativeSetWorkerToken(cleanTok, cleanHandle, cleanDev) }
+                jniControlExecutor.execute {
+                    runCatching { NativeBridge.nativeSetWorkerToken(cleanTok, cleanHandle, cleanDev) }
+                }
             }
         }
 
@@ -359,7 +378,9 @@ class OptimizerForegroundService : Service() {
                 }
                 runCatching { context.startService(svcIntent) }
             } else if (NativeBridge.isNativeLoaded()) {
-                runCatching { NativeBridge.nativeSetWorkerToken("", "", "") }
+                jniControlExecutor.execute {
+                    runCatching { NativeBridge.nativeSetWorkerToken("", "", "") }
+                }
             }
         }
 
@@ -443,9 +464,9 @@ class OptimizerForegroundService : Service() {
 
     private val running = AtomicBoolean(false)
     private val lastAllowCompute = AtomicBoolean(true)
+    private val confirmedIpsLcdPanel by lazy { detectConfirmedIpsLcdPanel() }
     private var workerThread: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile
     private var blackOledShowing: Boolean = false
     @Volatile
@@ -468,10 +489,11 @@ class OptimizerForegroundService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_UPDATE_OLED_MODE -> {
-                val wantOled = intent.getBooleanExtra(EXTRA_FORCE_OLED_PANEL, oledEnabledFlag.get())
+                val wantOled = intent.getBooleanExtra(EXTRA_FORCE_OLED_PANEL, oledEnabledFlag.get()) &&
+                    !confirmedIpsLcdPanel
                 val alreadyVisible = intent.getBooleanExtra(EXTRA_OLED_ALREADY_VISIBLE, false)
                 oledEnabledFlag.set(wantOled)
-                if (alreadyVisible && wantOled) {
+                if (alreadyVisible) {
                     blackOledShowing = true
                 }
                 sendBroadcast(
@@ -480,14 +502,48 @@ class OptimizerForegroundService : Service() {
                         putExtra(EXTRA_FORCE_OLED_PANEL, wantOled)
                     }
                 )
-                if (NativeBridge.isNativeLoaded() && running.get()) {
-                    runCatching {
-                        NativeBridge.nativeUpdateRuntimeConfig(activeServerUrlRef.get(), wantOled)
-                    }
+                if (!wantOled || !running.get()) {
+                    syncBlackOledKeepAlive(false)
                 }
-                // Keep OLED Saver open across both active compute AND thermal cooldown ticks.
-                syncBlackOledKeepAlive(wantOled && running.get())
                 if (running.get()) {
+                    val urlSnapshot = activeServerUrlRef.get()
+                    jniControlExecutor.execute {
+                        var allowOled = wantOled && lastAllowCompute.get()
+                        if (NativeBridge.isNativeLoaded() && running.get()) {
+                            runCatching {
+                                NativeBridge.nativeUpdateRuntimeConfig(
+                                    urlSnapshot,
+                                    wantOled && !confirmedIpsLcdPanel
+                                )
+                            }
+                            val batt = probeBatteryState(this@OptimizerForegroundService)
+                            val tickJson = runCatching {
+                                NativeBridge.nativeEvaluateHardwareTick(
+                                    batt.tempC,
+                                    batt.pct,
+                                    running.get()
+                                )
+                            }.getOrNull()
+                            val parsed = tickJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+                            val allowComp = parsed?.optBoolean("allow_compute", batt.tempC < 37.5f)
+                                ?: (batt.tempC < 37.5f)
+                            lastAllowCompute.set(allowComp)
+                            val guardOled = parsed?.optBoolean("enable_black_oled_activity", false)
+                                ?: false
+                            oledAllowedByGuardFlag.set(guardOled)
+                            oledGuardEvaluatedFlag.set(true)
+                            allowOled = wantOled && allowComp && guardOled
+                        }
+                        if (!allowOled && oledEnabledFlag.getAndSet(false)) {
+                            sendBroadcast(
+                                Intent(ACTION_OLED_STATE_CHANGED).apply {
+                                    setPackage(packageName)
+                                    putExtra(EXTRA_FORCE_OLED_PANEL, false)
+                                }
+                            )
+                        }
+                        syncBlackOledKeepAlive(allowOled && running.get())
+                    }
                     updateNotification(lastNotificationTitle, lastNotificationBody)
                 }
                 return if (running.get()) START_STICKY else START_NOT_STICKY
@@ -501,19 +557,26 @@ class OptimizerForegroundService : Service() {
             ACTION_RELOAD_MINER_AUTH -> {
                 val creds = loadMinerCredentials(this)
                 if (NativeBridge.isNativeLoaded()) {
-                    val authJson = NativeBridge.nativeSetWorkerToken(
-                        creds.workerToken,
-                        creds.accountHandle,
-                        creds.deviceId
-                    )
-                    ingestAndBroadcastJson(authJson, pushGraphPoint = false)
-                    if (creds.isLinked) {
-                        val targetUrl = activeServerUrlRef.get()
-                        Thread({
-                            val statusJson =
+                    val targetUrl = activeServerUrlRef.get()
+                    jniControlExecutor.execute {
+                        val authJson = runCatching {
+                            NativeBridge.nativeSetWorkerToken(
+                                creds.workerToken,
+                                creds.accountHandle,
+                                creds.deviceId
+                            )
+                        }.getOrNull()
+                        if (authJson != null) {
+                            ingestAndBroadcastJson(authJson, pushGraphPoint = false)
+                        }
+                        if (creds.isLinked) {
+                            val statusJson = runCatching {
                                 NativeBridge.nativeFetchWorkerStatus(targetUrl, creds.workerToken)
-                            ingestAndBroadcastJson(statusJson, pushGraphPoint = false)
-                        }, "cocursive-miner-status-sync").start()
+                            }.getOrNull()
+                            if (statusJson != null) {
+                                ingestAndBroadcastJson(statusJson, pushGraphPoint = false)
+                            }
+                        }
                     }
                 }
                 return if (running.get()) START_STICKY else START_NOT_STICKY
@@ -531,11 +594,11 @@ class OptimizerForegroundService : Service() {
         } else {
             loadSavedWebhookUrl(this)
         }
-        val oledRequested = if (intent != null && intent.hasExtra(EXTRA_FORCE_OLED_PANEL)) {
+        val oledRequested = (if (intent != null && intent.hasExtra(EXTRA_FORCE_OLED_PANEL)) {
             intent.getBooleanExtra(EXTRA_FORCE_OLED_PANEL, false)
         } else {
             oledEnabledFlag.get()
-        }
+        }) && !confirmedIpsLcdPanel
 
         saveServerUrl(this, serverUrl)
         oledEnabledFlag.set(oledRequested)
@@ -546,7 +609,7 @@ class OptimizerForegroundService : Service() {
             titleText = "CoCursive Miner • Starting",
             contentText = "Connecting to $compactHost..."
         )
-        acquireRadioAndCpuLocks()
+        acquireCpuWakeLock()
 
         if (running.compareAndSet(false, true)) {
             serviceRunningFlag.set(true)
@@ -555,17 +618,41 @@ class OptimizerForegroundService : Service() {
             }
             startOptimizerLoop(serverUrl, webhookUrl.takeIf { it.isNotBlank() }, oledRequested, startId)
         } else {
-            if (NativeBridge.isNativeLoaded()) {
-                val creds = loadMinerCredentials(this)
-                NativeBridge.nativeSetWorkerToken(
-                    creds.workerToken,
-                    creds.accountHandle,
-                    creds.deviceId
-                )
-                val upd = NativeBridge.nativeUpdateRuntimeConfig(serverUrl, oledRequested)
-                ingestAndBroadcastJson(upd, pushGraphPoint = false)
+            val creds = loadMinerCredentials(this)
+            jniControlExecutor.execute {
+                var allowOled = false
+                if (NativeBridge.isNativeLoaded()) {
+                    runCatching {
+                        NativeBridge.nativeSetWorkerToken(
+                            creds.workerToken,
+                            creds.accountHandle,
+                            creds.deviceId
+                        )
+                    }
+                    val upd = runCatching {
+                        NativeBridge.nativeUpdateRuntimeConfig(
+                            serverUrl,
+                            oledRequested && !confirmedIpsLcdPanel
+                        )
+                    }.getOrNull()
+                    if (upd != null) {
+                        ingestAndBroadcastJson(upd, pushGraphPoint = false)
+                    }
+                    val batt = probeBatteryState(this@OptimizerForegroundService)
+                    val tickJson = runCatching {
+                        NativeBridge.nativeEvaluateHardwareTick(batt.tempC, batt.pct, running.get())
+                    }.getOrNull()
+                    val parsed = tickJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    val allowComp = parsed?.optBoolean("allow_compute", batt.tempC < 37.5f)
+                        ?: (batt.tempC < 37.5f)
+                    lastAllowCompute.set(allowComp)
+                    val guardOled = parsed?.optBoolean("enable_black_oled_activity", false) ?: false
+                    oledAllowedByGuardFlag.set(guardOled)
+                    oledGuardEvaluatedFlag.set(true)
+                    allowOled = oledRequested && allowComp && guardOled
+                }
+                syncBlackOledKeepAlive(allowOled && running.get())
             }
-            syncBlackOledKeepAlive(oledRequested && running.get())
         }
         return START_STICKY
     }
@@ -593,16 +680,24 @@ class OptimizerForegroundService : Service() {
         startId: Int
     ) {
         val socName = detectSocIdentifier()
-        val vaultDir = File(filesDir, "gguf_flash_vault").absolutePath
+        val legacyVaultDir = File(filesDir, "gguf_flash_vault")
+        val vaultDirFile = File(filesDir, "synthetic_flash_vault")
+        val vaultDir = vaultDirFile.absolutePath
         val nodeId = defaultDeviceNodeId()
         val creds = loadMinerCredentials(this)
+        val effectiveInitialOled = initialOled && !confirmedIpsLcdPanel
 
         workerThread = Thread({
+            runCatching {
+                if (legacyVaultDir.exists()) {
+                    legacyVaultDir.deleteRecursively()
+                }
+            }
             if (NativeBridge.isNativeLoaded()) {
                 val initCfg = JSONObject().apply {
                     put("node_id", nodeId)
                     put("soc_identifier", socName)
-                    put("display_is_oled", initialOled)
+                    put("display_is_oled", effectiveInitialOled)
                     put("server_url", initialServerUrl)
                     put("vault_dir", vaultDir)
                     if (!webhookUrl.isNullOrBlank()) {
@@ -642,12 +737,16 @@ class OptimizerForegroundService : Service() {
                 val pct = batt.pct
                 val isCharging = batt.isCharging
                 var allowCompute = tempC < 37.5f
+                var allowBlackOled = false
 
                 if (NativeBridge.isNativeLoaded()) {
-                    val tickJson = NativeBridge.nativeEvaluateHardwareTick(tempC, pct, true)
+                    val tickJson = NativeBridge.nativeEvaluateHardwareTick(tempC, pct, running.get())
                     val parsed = runCatching { JSONObject(tickJson) }.getOrNull()
                     allowCompute = parsed?.optBoolean("allow_compute", allowCompute) ?: allowCompute
+                    allowBlackOled = parsed?.optBoolean("enable_black_oled_activity", false) ?: false
                     lastAllowCompute.set(allowCompute)
+                    oledAllowedByGuardFlag.set(allowBlackOled)
+                    oledGuardEvaluatedFlag.set(true)
                     synchronized(telemetryLock) {
                         batteryTempCVar = tempC
                         batteryPctVar = pct
@@ -656,7 +755,10 @@ class OptimizerForegroundService : Service() {
                             ?: thermalStateVar
                     }
                 } else {
+                    allowBlackOled = allowCompute && !confirmedIpsLcdPanel && isQualcommSnapdragonSoc(socName)
                     lastAllowCompute.set(allowCompute)
+                    oledAllowedByGuardFlag.set(allowBlackOled)
+                    oledGuardEvaluatedFlag.set(true)
                     synchronized(telemetryLock) {
                         batteryTempCVar = tempC
                         batteryPctVar = pct
@@ -664,8 +766,10 @@ class OptimizerForegroundService : Service() {
                     }
                 }
 
-                // Keep BlackOledKeepAliveActivity steadily open across BOTH compute & thermal cooldown!
-                syncBlackOledKeepAlive(oledEnabledFlag.get() && running.get())
+                // Honor `enable_black_oled_activity` from Rust thermal/panel guard: dismiss immediately
+                // during thermal cooldown (`>= 37.5°C`) or on IPS LCD / unsupported panels (`[F-11]`).
+                val shouldShowOled = oledEnabledFlag.get() && running.get() && allowCompute && allowBlackOled
+                syncBlackOledKeepAlive(shouldShowOled)
 
                 val powerPrefix = if (isCharging) "⚡ " else ""
                 if (allowCompute && NativeBridge.isNativeLoaded()) {
@@ -691,6 +795,7 @@ class OptimizerForegroundService : Service() {
                         put("ok", true)
                         put("event", "thermal_cooldown")
                         put("allow_compute", false)
+                        put("enable_black_oled_activity", false)
                         put("temp_c", tempC.toDouble())
                         put("battery_pct", pct)
                         put("battery_charging", isCharging)
@@ -709,7 +814,7 @@ class OptimizerForegroundService : Service() {
                     )
                 }
 
-                syncBlackOledKeepAlive(oledEnabledFlag.get() && running.get())
+                syncBlackOledKeepAlive(oledEnabledFlag.get() && running.get() && allowCompute && allowBlackOled)
 
                 try {
                     val elapsedCycleMs =
@@ -857,6 +962,9 @@ class OptimizerForegroundService : Service() {
                 parsed.put("battery_charging", batteryChargingVar)
                 parsed.put("thermal_state", thermalStateVar)
                 parsed.put("oled_keep_alive_active", blackOledShowing)
+                if (!parsed.has("enable_black_oled_activity")) {
+                    parsed.put("enable_black_oled_activity", oledAllowedByGuardFlag.get())
+                }
             }
             parsed.toString()
         } else {
@@ -868,6 +976,11 @@ class OptimizerForegroundService : Service() {
     private fun gracefulCheckpointAndStop(startId: Int) {
         val wasRunning = running.getAndSet(false)
         serviceRunningFlag.set(false)
+        oledAllowedByGuardFlag.set(false)
+        oledGuardEvaluatedFlag.set(false)
+        if (Thread.currentThread() !== workerThread) {
+            workerThread?.interrupt()
+        }
         if (oledEnabledFlag.getAndSet(false)) {
             sendBroadcast(
                 Intent(ACTION_OLED_STATE_CHANGED).apply {
@@ -880,12 +993,6 @@ class OptimizerForegroundService : Service() {
             forgeLinkStateVar = "IDLE"
         }
         dismissBlackOledKeepAlive()
-        if (wasRunning && NativeBridge.isNativeLoaded()) {
-            val ckpt = NativeBridge.nativeCheckpointAndShutdown()
-            ingestAndBroadcastJson(ckpt, pushGraphPoint = false)
-        } else {
-            broadcastStatus("{\"ok\":true,\"event\":\"stopped\"}")
-        }
         releaseLocks()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -893,7 +1000,24 @@ class OptimizerForegroundService : Service() {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
-        stopSelf(startId)
+
+        val finalizeShutdown = {
+            if (wasRunning && NativeBridge.isNativeLoaded()) {
+                val ckpt = runCatching { NativeBridge.nativeCheckpointAndShutdown() }.getOrNull()
+                if (ckpt != null) {
+                    ingestAndBroadcastJson(ckpt, pushGraphPoint = false)
+                }
+            } else {
+                broadcastStatus("{\"ok\":true,\"event\":\"stopped\"}")
+            }
+            stopSelf(startId)
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            jniControlExecutor.execute(finalizeShutdown)
+        } else {
+            finalizeShutdown()
+        }
     }
 
     @Synchronized
@@ -932,24 +1056,71 @@ class OptimizerForegroundService : Service() {
         return "$socMfg ${Build.HARDWARE} ${Build.BOARD}".trim()
     }
 
-    private fun acquireRadioAndCpuLocks() {
+    private fun isQualcommSnapdragonSoc(soc: String): Boolean {
+        val lower = soc.trim().lowercase(Locale.US)
+        return lower.contains("qualcomm") ||
+            lower.contains("snapdragon") ||
+            lower.contains("qcom") ||
+            lower.startsWith("sm8") ||
+            lower.startsWith("sm7") ||
+            lower.startsWith("sm6") ||
+            lower.startsWith("sdm") ||
+            lower.startsWith("msm")
+    }
+
+    private fun detectConfirmedIpsLcdPanel(): Boolean {
+        val sysfsCandidates = arrayOf(
+            "/sys/class/graphics/fb0/msm_fb_type",
+            "/sys/class/drm/card0-DSI-1/panel_name"
+        )
+        for (path in sysfsCandidates) {
+            val raw = runCatching { File(path).takeIf { it.canRead() }?.readText() }
+                .getOrNull()
+                ?.lowercase(Locale.US)
+                ?: continue
+            if ((raw.contains("lcd") || raw.contains("ips")) &&
+                !raw.contains("oled") &&
+                !raw.contains("amoled")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Acquires ONLY the partial CPU wake lock needed for background synthesis.
+     * `WifiManager.MulticastLock` is intentionally NOT held during normal operation (`[F-11]`)
+     * to prevent continuous Wi-Fi broadcast/multicast radio drain; use
+     * [withScopedUdpDiscoveryMulticastLock] only while actively scanning LAN UDP beacons.
+     */
+    private fun acquireCpuWakeLock() {
         val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (wakeLock == null && pm != null) {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AetherMesh::RingCpuLock")
                 .apply { setReferenceCounted(false); acquire() }
         }
+    }
+
+    /**
+     * Acquires `WifiManager.MulticastLock` strictly for the duration of an active UDP multicast
+     * discovery scan and releases it immediately in `finally`.
+     */
+    fun <T> withScopedUdpDiscoveryMulticastLock(scanBlock: () -> T): T {
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        if (multicastLock == null && wm != null) {
-            multicastLock = wm.createMulticastLock("AetherMesh::LanDiscoveryMulticast")
-                .apply { setReferenceCounted(false); acquire() }
+        val tempLock = wm?.createMulticastLock("AetherMesh::ScopedLanUdpScan")
+            ?.apply { setReferenceCounted(false) }
+        return try {
+            runCatching { tempLock?.acquire() }
+            scanBlock()
+        } finally {
+            runCatching {
+                if (tempLock?.isHeld == true) tempLock.release()
+            }
         }
     }
 
     private fun releaseLocks() {
-        runCatching {
-            if (multicastLock?.isHeld == true) multicastLock?.release()
-        }
-        multicastLock = null
         runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }

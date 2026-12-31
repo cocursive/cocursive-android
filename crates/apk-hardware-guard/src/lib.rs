@@ -360,4 +360,57 @@ Mems_allowed_list:\t0
         assert_eq!(tick.recommended_threads, 2);
         assert_eq!(tick.canary_sandbox_limit_mb, 64);
     }
+
+    #[test]
+    fn smart_plug_webhook_rejects_wan_hosts_and_caps_oversized_response_at_4096_bytes() {
+        // 1. Public WAN hosts, public literal IPs, cloud metadata IP, and header-injection URLs must fail closed.
+        for forbidden_url in [
+            "http://evil.example.com/hook",
+            "http://cocursive.com/hook",
+            "http://8.8.8.8/hook",
+            "http://1.1.1.1:8080/hook",
+            "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0/hook",
+            "http://user@192.168.1.10/hook",
+            "http://127.0.0.1/hook\r\nX-Injected:1",
+            "https://8.8.8.8/hook",
+        ] {
+            let err = dispatch_smart_plug_webhook(
+                forbidden_url,
+                "phone-guard",
+                SmartPlugAction::PlugOff,
+                80,
+                34.0,
+            )
+            .expect_err("WAN / unsafe smart-plug URL must be rejected");
+            assert!(!err.is_empty(), "expected descriptive error for {forbidden_url}");
+        }
+
+        // 2. Oversized streaming response (128 KiB) on loopback/LAN must be capped at 4,096 bytes without OOM.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind flood mock smart plug");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept flood webhook");
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf);
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+            let block = [b'X'; 8192];
+            for _ in 0..16 {
+                if sock.write_all(&block).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let status = dispatch_smart_plug_webhook(
+            &format!("http://{addr}/relay/cap"),
+            "phone-cap-test",
+            SmartPlugAction::PlugOn,
+            24,
+            31.5,
+        )
+        .expect("bounded 4096-byte webhook read must succeed");
+        assert_eq!(status, 200);
+        let _ = handle.join();
+    }
 }

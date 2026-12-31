@@ -729,7 +729,8 @@ pub fn encode_decode_fwht_sign_coherent(
     assert_eq!(error_buf.len(), orig_dim);
     assert_eq!(prev_input.len(), orig_dim);
     let padded_dim = ((orig_dim.max(1) + FWHT_BLOCK_SIZE - 1) / FWHT_BLOCK_SIZE) * FWHT_BLOCK_SIZE;
-    let levels_f = (((1u16 << quant_bits) - 1) as u8) as f32;
+    let safe_bits = quant_bits.clamp(1, 8);
+    let levels_f = ((1u32 << (safe_bits as u32)) - 1) as f32;
     let clamped_beta = beta.clamp(0.0, 0.98);
 
     let mut work = vec![0.0f32; padded_dim];
@@ -784,9 +785,10 @@ pub fn encode_decode_fwht_sign_coherent(
 }
 
 fn estimate_packet_wire_bytes(orig_dim: usize, quant_bits: u8) -> usize {
+    let safe_bits = quant_bits.clamp(1, 8) as usize;
     let padded = ((orig_dim + FWHT_BLOCK_SIZE - 1) / FWHT_BLOCK_SIZE) * FWHT_BLOCK_SIZE;
     let num_blocks = padded / FWHT_BLOCK_SIZE;
-    let packed_per_block = (FWHT_BLOCK_SIZE * (quant_bits as usize)) / 8;
+    let packed_per_block = (FWHT_BLOCK_SIZE * safe_bits) / 8;
     8 + num_blocks * (4 + packed_per_block)
 }
 
@@ -1028,11 +1030,13 @@ pub fn evaluate_local_anchor_guard(
 // Negative-Constraint Prompt / Failure Filter & Grammar-Constrained Synthesizer
 // ============================================================================
 
-/// Negative-constraint filter built from `failed_hypotheses` so `Qwen2.5-Coder` avoids
-/// re-proposing rejected quantization bit-widths or previously rejected policy IDs/regions.
+/// Negative-constraint filter built from `failed_hypotheses` so the AST policy synthesizer avoids
+/// re-proposing rejected quantization bit-widths, over-fuel padding, or rejected policy IDs.
 #[derive(Clone, Debug, Default)]
 pub struct NegativeConstraintFilter {
     pub forbid_2bit_quant: bool,
+    pub restrict_aux_padding: bool,
+    pub stagnant_cell_failures: [u32; 4],
     pub rejected_policy_ids: Vec<String>,
     pub low_tps_outputs: Vec<(RegimeCell, PolicyOutputs)>,
     pub prompt_summary: String,
@@ -1041,6 +1045,8 @@ pub struct NegativeConstraintFilter {
 impl NegativeConstraintFilter {
     pub fn from_failed_hypotheses(failures: &[FailedHypothesis]) -> Self {
         let mut forbid_2bit_quant = false;
+        let mut restrict_aux_padding = false;
+        let mut stagnant_cell_failures = [0u32; 4];
         let mut rejected_policy_ids = Vec::with_capacity(failures.len());
         let mut summary_clauses = Vec::new();
 
@@ -1055,12 +1061,15 @@ impl NegativeConstraintFilter {
                     ));
                 }
                 AnchorRejectReason::FuelExhausted { executed_steps, .. } => {
+                    restrict_aux_padding = true;
                     summary_clauses.push(format!("AVOID_OVER_FUEL(steps={executed_steps}>150)"));
                 }
                 AnchorRejectReason::DidNotBeatElite {
                     candidate_tps,
                     current_elite_tps,
                 } => {
+                    let c_idx = (f.target_cell as usize) % 4;
+                    stagnant_cell_failures[c_idx] = stagnant_cell_failures[c_idx].saturating_add(1);
                     summary_clauses.push(format!(
                         "BEAT_INCUMBENT(cell={},cand={candidate_tps:.2}<=elite={current_elite_tps:.2})",
                         f.target_cell.as_str()
@@ -1078,14 +1087,16 @@ impl NegativeConstraintFilter {
 
         Self {
             forbid_2bit_quant,
+            restrict_aux_padding,
+            stagnant_cell_failures,
             rejected_policy_ids,
             low_tps_outputs: Vec::new(),
             prompt_summary,
         }
     }
 
-    /// Deterministically hashes the target regime + negative constraint prompt into a valid
-    /// `Qwen2.5-Coder` seed token (`0 .. 151_936`).
+    /// Deterministically hashes the target regime + negative constraint summary into a valid
+    /// synthetic partition seed index (`0 .. 151_936`).
     pub fn prompt_seed_token(&self, cell: RegimeCell, proposal_index: u32, seed: u64) -> u32 {
         let mut h = seed ^ ((cell as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         h ^= (proposal_index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1688,7 +1699,7 @@ impl SynthesizedAstGenome {
         PolicyProgram {
             policy_id,
             generation,
-            author: "qwen2.5-coder-apk-ring".to_string(),
+            author: "apk-fwht-policy-synth".to_string(),
             instructions: pruned,
         }
     }
@@ -1815,9 +1826,10 @@ pub struct SynthesizedProposalBundle {
     pub lan_wire_bytes_used: usize,
 }
 
-/// Collaborative Policy Synthesizer running grammar-masked `Qwen2.5-Coder` token decoding across
-/// the 2-4 phone LAN ring, coupled with local Anchor pre-scoring, Tabu failure-archive hyperplane
-/// repulsion, and mandatory 1-2 GB Canary verification.
+/// Policy VM AST synthesizer combining deterministic synthetic Q4_0 flash-partition token seeding,
+/// local 4-hop Sign-Coherent FWHT Anchor pre-scoring, Tabu failure-archive hyperplane repulsion,
+/// and 64 MB Canary sandbox verification.
+#[derive(Clone)]
 pub struct CollaborativePolicySynthesizer {
     seed: u64,
     rng: DeterministicRng,
@@ -2369,14 +2381,14 @@ impl CollaborativePolicySynthesizer {
         };
         let suffix = self.rng.next_u32() & 0xFFFF;
         let mut policy_id = format!(
-            "apk-qwen-g{candidate_gen:03}-{}-{suffix:04x}",
+            "apk-synth-g{candidate_gen:03}-{}-{suffix:04x}",
             target_cell.as_str().to_lowercase(),
         );
         let mut program = genome.compile_to_vm_program(policy_id.clone(), candidate_gen);
         prune_candidate_dead_stores(&mut program);
         let mut instr_hash = hash_vm_instructions(&program.instructions);
 
-        // Enforce candidate uniqueness across ticks and against any observed incumbent `current_elite.program`.
+        // Enforce candidate uniqueness across ticks, rejected failure IDs, and observed incumbent `current_elite.program`.
         for attempt in 0..12u32 {
             let matches_incumbent = self.incumbent_elites[cell_idx]
                 .as_ref()
@@ -2385,12 +2397,19 @@ impl CollaborativePolicySynthesizer {
                         || inc.program.policy_id == program.policy_id
                 })
                 .unwrap_or(false);
-            if !matches_incumbent && !self.emitted_instruction_hashes.contains(&instr_hash) {
+            let matches_rejected_id = neg_filter
+                .rejected_policy_ids
+                .iter()
+                .any(|rid| rid == &program.policy_id);
+            if !matches_incumbent
+                && !matches_rejected_id
+                && !self.emitted_instruction_hashes.contains(&instr_hash)
+            {
                 break;
             }
             genome = self.diversify_colliding_genome(genome, gen, attempt);
             policy_id = format!(
-                "apk-qwen-g{candidate_gen:03}-{}-{:04x}",
+                "apk-synth-g{candidate_gen:03}-{}-{:04x}",
                 target_cell.as_str().to_lowercase(),
                 (suffix ^ ((attempt + 1) * 0x1F3D)) & 0xFFFF
             );
@@ -2534,21 +2553,37 @@ impl CollaborativePolicySynthesizer {
                 child.rollback_threshold = (parent.rollback_threshold
                     + 0.008 * self.rng.next_signed_f32())
                 .clamp(0.970, 0.986);
+                if neg_filter.forbid_2bit_quant {
+                    child.q_bits = child.q_bits.max(4.0);
+                    child.error_beta = child.error_beta.max(0.22);
+                }
+                if neg_filter.restrict_aux_padding {
+                    child.emit_aux_padding_ops = 0;
+                }
                 return child;
             }
         }
 
         // Clean exploration across `[0.10, 0.88]` for `error_beta` and adaptive `{4, 6, 8}`-bit
-        // quantization conditioned on active bandwidth (`upload_mbps`) and `rtt_ms`.
-        let _ = neg_filter;
-        let q_bits = select_adaptive_quant_bits(&active_inputs, tok_unit(0, &mut self.rng));
-        let error_beta = 0.10 + 0.78 * tok_unit(1, &mut self.rng);
+        // quantization conditioned on active bandwidth (`upload_mbps`), `rtt_ms`, and `neg_filter`.
+        let mut q_bits = select_adaptive_quant_bits(&active_inputs, tok_unit(0, &mut self.rng));
+        let mut error_beta = 0.10 + 0.78 * tok_unit(1, &mut self.rng);
+        if neg_filter.forbid_2bit_quant {
+            q_bits = q_bits.max(4.0);
+            error_beta = error_beta.max(0.22);
+        }
         let jitter_ratio_gate = 0.08 + 0.26 * tok_unit(2, &mut self.rng);
-        let calm_rtt_coeff = 0.075 + 0.22 * tok_unit(3, &mut self.rng);
+        let mut calm_rtt_coeff = 0.075 + 0.22 * tok_unit(3, &mut self.rng);
+        let mut bdp_node_scale = 0.012 + 0.036 * tok_unit(6, &mut self.rng);
+        if neg_filter.stagnant_cell_failures[cell_idx % 4] >= 2 {
+            let phase = ((tokens.first().copied().unwrap_or(0) & 7) as f32 - 3.5) / 3.5;
+            calm_rtt_coeff = (calm_rtt_coeff + 0.025 * phase).clamp(0.072, 0.33);
+            bdp_node_scale = (bdp_node_scale - 0.004 * phase).clamp(0.012, 0.052);
+        }
         let burst_rtt_coeff = (calm_rtt_coeff + 0.02 + 0.14 * tok_unit(4, &mut self.rng)).min(0.38);
         let jit_coeff = 0.08 + 0.52 * tok_unit(5, &mut self.rng);
-        let bdp_node_scale = 0.012 + 0.036 * tok_unit(6, &mut self.rng);
         let rollback_threshold = 0.972 + 0.014 * tok_unit(7, &mut self.rng);
+        let emit_aux_padding_ops = if neg_filter.restrict_aux_padding { 0 } else { 3 };
 
         SynthesizedAstGenome {
             q_bits,
@@ -2559,7 +2594,7 @@ impl CollaborativePolicySynthesizer {
             jit_coeff,
             bdp_node_scale,
             rollback_threshold,
-            emit_aux_padding_ops: 3,
+            emit_aux_padding_ops,
             wan_crossover_branch: None,
         }
     }

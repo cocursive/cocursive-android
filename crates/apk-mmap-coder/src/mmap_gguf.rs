@@ -13,8 +13,11 @@ pub const GGUF_MAGIC: u32 = 0x4655_4747;
 pub const GGUF_VERSION_V3: u32 = 3;
 /// OS flash page size (`4096` bytes) used for direct page-aligned `mmap` slices.
 pub const FLASH_PAGE_BYTES: usize = 4096;
-/// Exact Qwen2.5-Coder vocabulary cardinality (`151,936` BPE + special tokens).
-pub const QWEN25_VOCAB_SIZE: usize = 151_936;
+/// Synthetic partitioned flash-table cardinality (`151,936` rows, modeled on LLM BPE table sizes
+/// to benchmark bounded-RAM 6-way flash-tile scoring without shipping trained LLM weights).
+pub const SYNTHETIC_VOCAB_CARDINALITY: usize = 151_936;
+/// Backward-compatible constant alias for `SYNTHETIC_VOCAB_CARDINALITY`.
+pub const QWEN25_VOCAB_SIZE: usize = SYNTHETIC_VOCAB_CARDINALITY;
 /// Number of distributed LAN vocabulary partitions (`6-way` split across 2-4 phones).
 pub const VOCAB_SPLIT_WAYS: usize = 6;
 /// Number of top token candidates exchanged per vocab shard (`8 * (u32 + f32) = 64 bytes`).
@@ -197,7 +200,9 @@ impl Top8LogitPacket {
     }
 }
 
-/// Geometry and page-aligned flash file offsets for a `Qwen2.5-Coder` GGUF v3 shard vault.
+/// Geometry and page-aligned flash file offsets for a deterministic synthetic `Q4_0` benchmark vault
+/// (uses a 24-byte `GGUF` v3 magic header stub followed by page-aligned PRNG basis blocks;
+/// intentionally omits GGUF KV metadata/tensor directories and trained LLM weights).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GgufVaultLayout {
     pub total_layers: usize,
@@ -496,8 +501,9 @@ pub fn pread_exact_u64(file: &File, offset: u64, dst: &mut [u8]) -> Result<(), S
     }
 }
 
-/// Page-aligned GGUF flash vault backing `Qwen2.5-Coder` layers and 151,936-token vocabulary
-/// without ever heap-loading the embedding or `lm_head` tables.
+/// Page-aligned synthetic `Q4_0` flash vault exercising bounded-RAM flash windowing (`mmap` / `pread64`)
+/// across `total_layers` synthetic `64x64` blocks and a `151,936`-row partitioned lookup table
+/// without heap-loading the full table or bundling real LLM weights.
 pub struct GgufFlashVault {
     path: PathBuf,
     file: File,
@@ -505,7 +511,7 @@ pub struct GgufFlashVault {
 }
 
 impl GgufFlashVault {
-    /// Creates (or opens if already matching) a deterministic GGUF v3 page-aligned `Qwen2.5-Coder`
+    /// Creates (or opens if already matching) a deterministic synthetic `Q4_0` page-aligned
     /// flash vault on disk with `vocab_size` (`151,936`), `total_layers`, and `hidden_dim`.
     /// Optional `base_sparse_offset` allows testing `> 2 GB` (`2.8 GB+`) file offsets cleanly!
     pub fn build_or_open(

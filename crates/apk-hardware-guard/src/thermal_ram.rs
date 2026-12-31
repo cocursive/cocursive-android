@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
@@ -457,8 +457,89 @@ pub fn plan_safe_flash_window(
     })
 }
 
-/// Dispatches an optional local HTTP `POST` smart-plug webhook (`PLUG_ON` at `<= 25%` or
+/// Hard byte cap (`4,096` bytes) on inbound smart-plug webhook HTTP responses to prevent OOM.
+pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 4096;
+
+/// Returns `true` strictly for private RFC1918 LAN, link-local (excluding cloud metadata
+/// `169.254.169.254`), RFC4193 ULA, or loopback IP addresses permitted for local smart-plug control.
+pub fn is_allowed_smart_plug_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4 == Ipv4Addr::new(169, 254, 169, 254)
+            {
+                return false;
+            }
+            v4.is_loopback() || v4.is_private() || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_allowed_smart_plug_ip(IpAddr::V4(mapped_v4));
+            }
+            if v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn split_webhook_host_port(authority: &str) -> Result<(String, u16), String> {
+    let auth = authority.trim();
+    if auth.is_empty() || auth.contains('@') {
+        return Err("invalid or userinfo-bearing smart-plug webhook authority".to_string());
+    }
+    if let Some(rest) = auth.strip_prefix('[') {
+        let (ipv6_str, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "unclosed IPv6 bracket in smart-plug webhook URL".to_string())?;
+        let port = if tail.is_empty() {
+            80u16
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid webhook port '{p_str}'"))?
+        } else {
+            return Err("invalid trailing characters after IPv6 authority".to_string());
+        };
+        return Ok((ipv6_str.to_string(), port));
+    }
+    if let Some((h, p_str)) = auth.rsplit_once(':') {
+        if !h.is_empty() && !h.contains(':') {
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid webhook port '{p_str}'"))?;
+            return Ok((h.to_string(), port));
+        }
+    }
+    Ok((auth.to_string(), 80u16))
+}
+
+fn is_allowed_smart_plug_host_token(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip4) = lower.parse::<Ipv4Addr>() {
+        return is_allowed_smart_plug_ip(IpAddr::V4(ip4));
+    }
+    if let Ok(ip6) = lower.parse::<Ipv6Addr>() {
+        return is_allowed_smart_plug_ip(IpAddr::V6(ip6));
+    }
+    false
+}
+
+/// Dispatches an optional local-LAN HTTP `POST` smart-plug webhook (`PLUG_ON` at `<= 25%` or
 /// `PLUG_OFF` at `>= 80%`) over a short-timeout TCP socket.
+///
+/// Security guards:
+/// - Rejects arbitrary WAN hostnames and public IP addresses (strictly restricted to private
+///   RFC1918 LAN, link-local, `.local` mDNS, and loopback IPs verified after resolution).
+/// - Rejects control characters / whitespace to prevent HTTP header injection.
+/// - Caps inbound socket reads to `MAX_WEBHOOK_RESPONSE_BYTES` (`4,096` bytes) via `.take(4096)`.
 pub fn dispatch_smart_plug_webhook(
     webhook_url: &str,
     device_id: &str,
@@ -466,25 +547,39 @@ pub fn dispatch_smart_plug_webhook(
     battery_pct: u8,
     temp_c: f32,
 ) -> Result<u16, String> {
-    let stripped = webhook_url
-        .trim()
-        .strip_prefix("http://")
-        .ok_or_else(|| "smart-plug webhook URL must start with http://".to_string())?;
+    let trimmed = webhook_url.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return Err("smart-plug webhook URL contains illegal control or whitespace characters".to_string());
+    }
+    let stripped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return Err("smart-plug webhook URL must start with http:// on private LAN".to_string());
+    };
     let (host_port, path) = match stripped.split_once('/') {
         Some((hp, rest)) => (hp, format!("/{rest}")),
         None => (stripped, "/".to_string()),
     };
-    let host_port_default = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
 
-    let addr: SocketAddr = host_port_default
+    let (host_only, port) = split_webhook_host_port(host_port)?;
+    if !is_allowed_smart_plug_host_token(&host_only) {
+        return Err(format!(
+            "refusing smart-plug webhook over cleartext HTTP to non-LAN/WAN host '{host_only}'"
+        ));
+    }
+
+    let addr: SocketAddr = (host_only.as_str(), port)
         .to_socket_addrs()
-        .map_err(|e| format!("failed to resolve webhook host {host_port_default}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no socket address resolved for {host_port_default}"))?;
+        .map_err(|e| format!("failed to resolve webhook host {host_only}:{port}: {e}"))?
+        .find(|sa| is_allowed_smart_plug_ip(sa.ip()))
+        .ok_or_else(|| {
+            format!(
+                "refusing smart-plug webhook: '{host_only}:{port}' did not resolve to a private LAN or loopback IP"
+            )
+        })?;
 
     let body = serde_json::json!({
         "device_id": device_id,
@@ -499,16 +594,30 @@ pub fn dispatch_smart_plug_webhook(
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
 
+    let host_hdr = if host_only.contains(':') {
+        if port == 80 {
+            format!("[{host_only}]")
+        } else {
+            format!("[{host_only}]:{port}")
+        }
+    } else if port == 80 {
+        host_only
+    } else {
+        format!("{host_only}:{port}")
+    };
+
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("webhook write error: {e}"))?;
 
-    let mut resp = Vec::new();
-    let _ = stream.read_to_end(&mut resp);
+    let mut resp = Vec::with_capacity(256);
+    let _ = (&mut stream)
+        .take(MAX_WEBHOOK_RESPONSE_BYTES as u64)
+        .read_to_end(&mut resp);
     let text = String::from_utf8_lossy(&resp);
     let status_code = text
         .lines()

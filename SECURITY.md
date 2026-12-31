@@ -24,14 +24,15 @@ A legitimate concern when auditing any sideloaded distributed-compute APK is whe
   - Pairing a device via a 6-character code (`POST /api/miner/pair/claim`) issues a scoped `ccw_...` (`MINE_ONLY`) worker bearer token. This token cannot access account settings, email, sessions, or token transfers on `cocursive.com`.
   - Stored exclusively in app-private `Context.MODE_PRIVATE` `SharedPreferences` (`android:allowBackup="false"`).
   - Automatically scrubbed/masked (`ccw_****xxxx`) in `Debug` implementations, UI views, and local broadcast telemetry JSON.
-  - `ForgeHttpClient` refuses to attach `Authorization: Bearer` headers on any non-loopback cleartext HTTP endpoint.
+  - `ForgeHttpClient` refuses to attach `Authorization: Bearer` headers (or claim pairing tokens) on any non-loopback cleartext HTTP endpoint—strictly limiting cleartext loopback auth to `127.0.0.1`, `::1`, and `localhost` (excluding `10.0.2.2` and RFC1918 LAN IPs) and enforcing `network_security_config.xml` parity on Android POSIX sockets.
+  - Optional smart-plug battery-guard webhooks (`dispatch_smart_plug_webhook`) are restricted strictly to private RFC1918 LAN / link-local / loopback IPs and cap inbound socket reads to `4,096` bytes (`.take(4096)`).
 
 ---
 
 ## 3. Safe Update Notification (Zero Self-Install Permissions)
 
 - **No `REQUEST_INSTALL_PACKAGES`**: This application intentionally omits `REQUEST_INSTALL_PACKAGES` and never silently downloads or installs APK binaries in the background.
-- **Domain-Allowlisted HTTPS Intent**: `UpdateChecker.kt` queries `https://cocursive.com/api/apk/version` (5-second timeout, at startup and at most once every 6 hours) and displays a banner with the expected **SHA-256** digest. Tapping **Download Update (APK)** opens the user's system browser via `Intent.ACTION_VIEW` ONLY after verifying that the URL scheme is `https://`, contains no userinfo (`@`), and targets `cocursive.com` or `github.com`.
+- **Mandatory SHA-256 & Prefix-Allowlisted HTTPS Intent**: `UpdateChecker.kt` queries `https://cocursive.com/api/apk/version` (5-second timeout, at startup and at most once every 6 hours), requires a valid 64-character hex `sha256` digest, and displays a banner with the expected **SHA-256** checksum. Tapping **Download Update (APK)** opens the user's system browser via `Intent.ACTION_VIEW` ONLY after verifying that the URL scheme is `https://`, contains no userinfo (`@`) or path traversal, and targets `cocursive.com` (`*.cocursive.com`) or `https://github.com/cocursive/...`.
 
 ---
 

@@ -933,7 +933,13 @@ class MainActivity : Activity() {
     }
 
     private fun enterOledScreenSaver() {
-        if (!OptimizerForegroundService.isServiceRunning()) return
+        val snap = OptimizerForegroundService.readSnapshot()
+        if (!snap.serviceRunning) return
+        val isCooling = snap.thermalState.contains("Paused", ignoreCase = true) ||
+            snap.batteryTempC >= 37.5f
+        if (isCooling || !OptimizerForegroundService.isBlackOledAllowedByGuard()) {
+            return
+        }
         hideKeyboard()
         val oledIntent = Intent(this, BlackOledKeepAliveActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
@@ -1296,11 +1302,14 @@ class MainActivity : Activity() {
                 primaryMiningButton.isEnabled = true
                 primaryMiningButton.setTextColor(Color.parseColor("#EDF3FC"))
                 primaryMiningButton.background = createCardDrawable("#1A2638", "#39506E", 8f * dp)
+                val oledAllowed = !isCooling && OptimizerForegroundService.isBlackOledAllowedByGuard()
                 oledSaverButton.visibility = View.VISIBLE
-                oledSaverButton.text = if (snap.oledEnabled) {
-                    "🌙  OLED Screen Saver Active"
-                } else {
-                    "🌙  OLED Screen Saver (Burn-In Safe)"
+                oledSaverButton.isEnabled = oledAllowed
+                oledSaverButton.text = when {
+                    isCooling -> "🌙  OLED Saver Paused (Thermal Cooldown)"
+                    !oledAllowed -> "🌙  OLED Saver Unavailable (LCD / Non-OLED Guard)"
+                    snap.oledEnabled -> "🌙  OLED Screen Saver Active"
+                    else -> "🌙  OLED Screen Saver (Burn-In Safe)"
                 }
             }
             startingOptimistic -> {
@@ -1422,12 +1431,13 @@ class MainActivity : Activity() {
         val vaultText = if (snap.vaultSizeDecimalMb > 0.0) {
             "${"%.1f".format(snap.vaultSizeDecimalMb)} MB"
         } else {
-            "mmap ready"
+            "synthetic Q4_0 ready"
         }
         engineDiagView.text =
             "NDK Engine: ${if (NativeBridge.isNativeLoaded()) "Loaded" else "Missing"}  •  Endpoint: ${extractCompactHost(savedServer)}\n" +
+                "Mode: Local FWHT Policy VM Synth + 127.0.0.1 Canary Sim (64d synthetic Q4_0)\n" +
                 "Regime: ${snap.activeRegime}  •  Cosine: $cosText\n" +
-                "Canary: $canaryTag  •  Vault: $vaultText  •  Steps: ${snap.steps}  •  APK: ${"%.2f".format(apkFileDecimalMb)} MB"
+                "Canary: $canaryTag  •  Synth Vault: $vaultText  •  Steps: ${snap.steps}  •  APK: ${"%.2f".format(apkFileDecimalMb)} MB"
 
         if (!rawPayload.isNullOrBlank()) {
             telemetryTraceView.text = rawPayload
@@ -1577,6 +1587,7 @@ class MainActivity : Activity() {
             "Anonymous / Unlinked"
         }
         return "Native NDK Engine Loaded: ${NativeBridge.isNativeLoaded()}\n" +
+            "Compute Mode: Local FWHT Policy VM Synth + 127.0.0.1 Loopback Canary Sim\n" +
             "CoCursive Endpoint: ${OptimizerForegroundService.loadSavedServerUrl(this)}\n" +
             "Miner Ledger Auth: $authStatus\n" +
             "APK Package Size: ${"%.2f".format(apkFileDecimalMb)} MB (decimal)"

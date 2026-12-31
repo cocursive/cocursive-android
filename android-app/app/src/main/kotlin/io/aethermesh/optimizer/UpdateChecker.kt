@@ -68,23 +68,33 @@ object UpdateChecker {
             @Suppress("DEPRECATION")
             pkgInfo.versionCode
         }
-    }.getOrDefault(9)
+    }.getOrDefault(10)
 
     fun currentVersionName(context: Context): String = runCatching {
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
             ?.trim()
             ?.takeIf { it.isNotBlank() }
-    }.getOrNull() ?: "0.4.4"
+    }.getOrNull() ?: "0.4.5"
+
+    fun isValidSha256Hex(sha: String?): Boolean {
+        val clean = sha?.trim().orEmpty()
+        return clean.length == 64 && clean.all { it in '0'..'9' || it in 'a'..'f' }
+    }
 
     /**
-     * Verifies that `rawUrl` uses `https://` without userinfo tricks and points exclusively to
-     * `cocursive.com` (or `*.cocursive.com`) or `github.com` (or `*.github.com`).
+     * Verifies that `rawUrl` uses `https://` without userinfo or path-traversal tricks and points
+     * exclusively to `cocursive.com` (`*.cocursive.com`) or `https://github.com/cocursive/...`.
      */
     fun isTrustedUpdateHttpsUrl(rawUrl: String?): Boolean {
         val trimmed = rawUrl?.trim().orEmpty()
         if (trimmed.length < 10) return false
         if (trimmed.any { it.isWhitespace() || it.isISOControl() || it == '\\' }) return false
         if (!trimmed.regionMatches(0, "https://", 0, 8, ignoreCase = true)) return false
+
+        val lowerTrimmed = trimmed.lowercase(Locale.US)
+        if (lowerTrimmed.contains("%2e") || lowerTrimmed.contains("%2f") || lowerTrimmed.contains("%5c")) {
+            return false
+        }
 
         val parsedJava = runCatching { URI(trimmed) }.getOrNull() ?: return false
         if (!parsedJava.scheme.equals("https", ignoreCase = true)) return false
@@ -93,15 +103,28 @@ object UpdateChecker {
         val host = parsedJava.host?.trim()?.lowercase(Locale.US).orEmpty()
         if (host.isEmpty()) return false
 
-        val trustedDomain = host == "cocursive.com" ||
-            host.endsWith(".cocursive.com") ||
-            host == "github.com" ||
-            host.endsWith(".github.com")
-        if (!trustedDomain) return false
+        val rawPath = parsedJava.rawPath.orEmpty()
+        if (rawPath.split('/').any { it == ".." }) return false
 
         val androidUri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
-        return androidUri.scheme.equals("https", ignoreCase = true) &&
-            androidUri.host?.lowercase(Locale.US) == host
+        if (!androidUri.scheme.equals("https", ignoreCase = true) ||
+            androidUri.host?.lowercase(Locale.US) != host
+        ) {
+            return false
+        }
+
+        if (host == "cocursive.com" || host.endsWith(".cocursive.com")) {
+            return true
+        }
+        if (host == "github.com") {
+            val normPath = rawPath.lowercase(Locale.US)
+            val androidPath = androidUri.path?.lowercase(Locale.US).orEmpty()
+            if (normPath.startsWith("/cocursive/") && androidPath.startsWith("/cocursive/")) {
+                val repoRest = normPath.removePrefix("/cocursive/").trim('/')
+                return repoRest.isNotEmpty()
+            }
+        }
+        return false
     }
 
     fun formatShortSha256(sha256: String): String {
@@ -140,6 +163,7 @@ object UpdateChecker {
                 val sha = obj.optString("sha256", "").trim().lowercase(Locale.US)
                 val notes = obj.optString("notes", "").trim()
                 if (vCode <= currentVersionCode || vName.isEmpty()) return null
+                if (!isValidSha256Hex(sha)) return null
                 if (!isTrustedUpdateHttpsUrl(dlUrl)) return null
                 if (ghUrl != null && !isTrustedUpdateHttpsUrl(ghUrl)) return null
                 return AvailableUpdate(
@@ -189,12 +213,7 @@ object UpdateChecker {
             .substringBefore(' ')
             .substringBefore('\t')
             .lowercase(Locale.US)
-        if (shaToken.isNotEmpty()) {
-            val validHex = shaToken.length == 64 && shaToken.all {
-                it in '0'..'9' || it in 'a'..'f'
-            }
-            if (!validHex) return null
-        }
+        if (!isValidSha256Hex(shaToken)) return null
 
         val notes = obj.optString("notes", "")
             .trim()
@@ -231,10 +250,10 @@ object UpdateChecker {
         val vName = prefs.getString(KEY_SAVED_VERSION_NAME, "")?.trim().orEmpty()
         val dlUrl = prefs.getString(KEY_SAVED_DOWNLOAD_URL, "")?.trim().orEmpty()
         val ghUrl = prefs.getString(KEY_SAVED_GITHUB_URL, "")?.trim()?.takeIf { it.isNotEmpty() }
-        val sha = prefs.getString(KEY_SAVED_SHA256, "")?.trim().orEmpty()
+        val sha = prefs.getString(KEY_SAVED_SHA256, "")?.trim()?.lowercase(Locale.US).orEmpty()
         val notes = prefs.getString(KEY_SAVED_NOTES, "")?.trim().orEmpty()
 
-        if (vName.isEmpty() || !isTrustedUpdateHttpsUrl(dlUrl)) {
+        if (vName.isEmpty() || !isValidSha256Hex(sha) || !isTrustedUpdateHttpsUrl(dlUrl)) {
             clearSavedUpdate(appCtx)
             return null
         }
@@ -376,7 +395,7 @@ object UpdateChecker {
             conn.readTimeout = HTTP_TIMEOUT_MS
             conn.instanceFollowRedirects = false
             conn.useCaches = false
-            conn.setRequestProperty("User-Agent", "CoCursive-Android-NDK/0.4.4")
+            conn.setRequestProperty("User-Agent", "CoCursive-Android-NDK/0.4.5")
             conn.setRequestProperty("Accept", "application/json")
 
             val status = conn.responseCode

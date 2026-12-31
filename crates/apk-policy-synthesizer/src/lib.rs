@@ -8,14 +8,16 @@ mod tests {
         encode_decode_fwht_sign_coherent, evaluate_local_anchor_guard, fwht_inplace,
         hash_vm_instructions, prune_candidate_dead_stores, select_adaptive_quant_bits,
         simplify_and_prune_vm_instructions, AnchorRejectReason, CellEliteEntry,
-        CollaborativePolicySynthesizer, FailedHypothesis, PolicyInputs, PolicyProgram, RegimeCell,
-        SynthesizedAstGenome, VmOp, IMMUTABLE_ANCHOR_MIN_COSINE, RING_BENCHMARK_SEED,
+        CollaborativePolicySynthesizer, FailedHypothesis, NegativeConstraintFilter, PolicyInputs,
+        PolicyProgram, RegimeCell, SynthesizedAstGenome, VmOp, IMMUTABLE_ANCHOR_MIN_COSINE,
+        RING_BENCHMARK_SEED,
     };
     use crate::forge_client::{
-        endpoint_allows_bearer_token, exchange_http11_over_stream, is_trusted_update_https_url,
-        mask_worker_token, normalize_forge_base_url, parse_apk_update_manifest,
-        parse_forge_endpoint, ForgeHttpClient, NegotiatedForgeSchema, COMPUTE_TOKEN_SYMBOL,
-        DEFAULT_FORGE_TIMEOUT_MS, FORGE_USER_AGENT, MAX_HTTP_RESPONSE_BYTES,
+        endpoint_allowed_by_android_network_policy, endpoint_allows_bearer_token,
+        exchange_http11_over_stream, is_trusted_update_https_url, mask_worker_token,
+        normalize_forge_base_url, parse_apk_update_manifest, parse_forge_endpoint, ForgeHttpClient,
+        NegotiatedForgeSchema, COMPUTE_TOKEN_SYMBOL, DEFAULT_FORGE_TIMEOUT_MS, FORGE_USER_AGENT,
+        MAX_HTTP_RESPONSE_BYTES,
     };
     use apk_mmap_coder::lan_ring::{CollaborativeLanRing, VirtualPhoneNode};
     use apk_mmap_coder::mmap_gguf::QWEN25_VOCAB_SIZE;
@@ -161,7 +163,8 @@ mod tests {
             "https://api.cocursive.com/mesh"
         );
 
-        // Bare private/localhost IPs and explicit local/test http:// preserve http://
+        // Bare strict loopback IPs (`127.0.0.1`, `localhost`, `[::1]`) default to http://;
+        // bare RFC1918 LAN IPs (`10.0.2.2`, `192.168.x`, `10.x`, `172.16-31.x`) normalize safely to https://!
         assert_eq!(
             ForgeHttpClient::new("127.0.0.1").base_url(),
             "http://127.0.0.1"
@@ -171,12 +174,16 @@ mod tests {
             "http://127.0.0.1:8080"
         );
         assert_eq!(
+            ForgeHttpClient::new("[::1]:8080/").base_url(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
             ForgeHttpClient::new("10.0.2.2:8080").base_url(),
-            "http://10.0.2.2:8080"
+            "https://10.0.2.2:8080"
         );
         assert_eq!(
             ForgeHttpClient::new("192.168.1.100").base_url(),
-            "http://192.168.1.100"
+            "https://192.168.1.100"
         );
         assert_eq!(
             ForgeHttpClient::new("http://192.168.1.100:8080/").base_url(),
@@ -184,11 +191,11 @@ mod tests {
         );
         assert_eq!(
             ForgeHttpClient::new("10.0.0.42").base_url(),
-            "http://10.0.0.42"
+            "https://10.0.0.42"
         );
         assert_eq!(
             ForgeHttpClient::new("172.20.1.5:8080").base_url(),
-            "http://172.20.1.5:8080"
+            "https://172.20.1.5:8080"
         );
         assert_eq!(
             ForgeHttpClient::new("localhost").base_url(),
@@ -566,11 +573,10 @@ mod tests {
             );
         }
 
-        // 2. Approved loopback cleartext HTTP endpoints (`127.0.0.1`, `localhost`, `10.0.2.2`, `[::1]`) allow Bearer auth.
+        // 2. Approved strict host-loopback cleartext HTTP endpoints (`127.0.0.1`, `localhost`, `[::1]`) allow Bearer auth.
         for loopback_url in [
             "http://127.0.0.1:8080",
             "http://localhost:8080",
-            "http://10.0.2.2:8080",
             "http://[::1]:8080",
         ] {
             let client =
@@ -578,22 +584,25 @@ mod tests {
             let ep = parse_forge_endpoint(client.base_url(), "/api/apk-forge/job").expect("ep");
             assert!(!ep.is_https);
             assert!(endpoint_allows_bearer_token(&ep));
+            assert!(endpoint_allowed_by_android_network_policy(&ep));
             let req = client.build_http11_request(&ep, "GET", None, true);
             assert!(
                 req.contains(&format!("Authorization: Bearer {secret}\r\n")),
-                "Loopback endpoint {} must allow Bearer header for local dev/emulator",
+                "Loopback endpoint {} must allow Bearer header for local dev",
                 client.base_url()
             );
         }
 
-        // 3. Non-loopback cleartext HTTP endpoints (RFC1918 LAN IPs, non-10.0.2.2 10.x, .local, .test)
-        //    MUST suppress `Authorization: Bearer` on Forge requests and refuse `fetch_worker_status`.
+        // 3. Non-loopback cleartext HTTP endpoints (including `10.0.2.2`, RFC1918 LAN IPs, `.localhost` subdomains, `.local`, `.test`)
+        //    MUST suppress `Authorization: Bearer`, fail Android network_security_config check, and refuse `fetch_worker_status` & `claim_pairing_code`.
         for lan_cleartext_url in [
+            "http://10.0.2.2:8080",
             "http://192.168.1.50:8080",
-            "192.168.0.12:8080",
+            "http://192.168.0.12:8080",
             "http://10.0.0.42:8080",
             "http://10.0.2.3:8080",
             "http://172.20.1.5:8080",
+            "http://evil.localhost:8080",
             "http://phone-anchor.local:8080",
             "http://forge.test:8080",
         ] {
@@ -602,6 +611,7 @@ mod tests {
             let ep = parse_forge_endpoint(client.base_url(), "/api/apk-forge/job").expect("ep");
             assert!(!ep.is_https);
             assert!(!endpoint_allows_bearer_token(&ep));
+            assert!(!endpoint_allowed_by_android_network_policy(&ep));
 
             let job_req = client.build_http11_request(&ep, "GET", None, true);
             assert!(
@@ -619,6 +629,11 @@ mod tests {
                 .fetch_worker_status()
                 .expect_err("fetch_worker_status must refuse cleartext non-loopback HTTP");
             assert!(status_err.contains("refusing to transmit Authorization: Bearer"));
+
+            let claim_err = client
+                .claim_pairing_code("K9P-4X2", "Pixel", "ANDROID-NDK")
+                .expect_err("claim_pairing_code must refuse cleartext non-loopback HTTP");
+            assert!(claim_err.contains("refusing to claim worker_token"));
         }
 
         // Also guard raw manual `http://cocursive.com` ParsedForgeEndpoint even if normalize_forge_base_url was bypassed.
@@ -1083,8 +1098,8 @@ mod tests {
     }
 
     #[test]
-    fn forge_http_client_sends_v044_user_agent_reuses_keepalive_socket_and_retries_on_idle_drop() {
-        assert_eq!(FORGE_USER_AGENT, "CoCursive-Android-NDK/0.4.4");
+    fn forge_http_client_sends_v045_user_agent_reuses_keepalive_socket_and_retries_on_idle_drop() {
+        assert_eq!(FORGE_USER_AGENT, "CoCursive-Android-NDK/0.4.5");
         assert_eq!(
             FORGE_USER_AGENT,
             format!("CoCursive-Android-NDK/{}", env!("CARGO_PKG_VERSION"))
@@ -1121,7 +1136,7 @@ mod tests {
             // Request 1 on conn1: GET /api/apk-forge/job
             let n1 = conn1.read(&mut buf).expect("read req 1");
             let req1 = String::from_utf8_lossy(&buf[..n1]);
-            assert!(req1.contains("User-Agent: CoCursive-Android-NDK/0.4.4\r\n"));
+            assert!(req1.contains("User-Agent: CoCursive-Android-NDK/0.4.5\r\n"));
             assert!(req1.contains("Connection: keep-alive\r\n"));
             let job_body = serde_json::json!({
                 "weakest_cell": "RegionalCellular",
@@ -1144,7 +1159,7 @@ mod tests {
             assert!(n2 > 0, "client must reuse keep-alive conn1 for second request");
             let req2 = String::from_utf8_lossy(&buf[..n2]);
             assert!(req2.contains("POST /api/apk-forge/submit HTTP/1.1"));
-            assert!(req2.contains("User-Agent: CoCursive-Android-NDK/0.4.4\r\n"));
+            assert!(req2.contains("User-Agent: CoCursive-Android-NDK/0.4.5\r\n"));
             let sub_body = serde_json::json!({
                 "promoted": false,
                 "target_cell": "RegionalCellular",
@@ -1222,7 +1237,7 @@ mod tests {
             .expect("newer installed version")
             .is_none());
 
-        // Strict HTTPS & domain allowlist checks (`cocursive.com` & `github.com` only).
+        // Strict HTTPS & prefix allowlist checks (`cocursive.com` & `https://github.com/cocursive/...` ONLY).
         assert!(is_trusted_update_https_url(
             "https://cocursive.com/AetherMesh-Optimizer.apk"
         ));
@@ -1230,7 +1245,7 @@ mod tests {
             "https://cdn.cocursive.com/releases/AetherMesh-Optimizer.apk"
         ));
         assert!(is_trusted_update_https_url(
-            "https://github.com/org/repo/releases/download/v0.4.5/app.apk"
+            "https://github.com/cocursive/cocursive-android/releases/download/v0.4.5/AetherMesh-Optimizer.apk"
         ));
 
         for bad_url in [
@@ -1238,6 +1253,12 @@ mod tests {
             "https://evil-domain.org/AetherMesh-Optimizer.apk",
             "https://cocursive.com.evil.org/AetherMesh-Optimizer.apk",
             "https://cocursive.com@evil.org/AetherMesh-Optimizer.apk",
+            "https://github.com/org/repo/releases/download/v0.4.5/app.apk",
+            "https://github.com/cocursive/../attacker/releases/download/v0.4.5/app.apk",
+            "https://github.com/cocursive/%2e%2e/attacker/app.apk",
+            "https://github.com/cocursive",
+            "https://github.com/cocursive/",
+            "https://gist.github.com/cocursive/raw/app.apk",
             "javascript:alert(1)",
             "file:///sdcard/Download/app.apk",
         ] {
@@ -1258,14 +1279,159 @@ mod tests {
             );
         }
 
-        // Malformed SHA-256 (wrong length or non-hex) must fail closed.
-        let bad_sha_manifest = serde_json::json!({
-            "version_code": 12,
-            "version_name": "0.5.0",
-            "download_url": "https://cocursive.com/AetherMesh-Optimizer.apk",
-            "sha256": "deadbeef_too_short"
-        })
-        .to_string();
-        assert!(parse_apk_update_manifest(&bad_sha_manifest, 9).is_err());
+        // Missing, empty, null, or malformed SHA-256 must ALL fail closed (`[F-10]`).
+        for bad_sha in [
+            serde_json::Value::Null,
+            serde_json::Value::String(String::new()),
+            serde_json::Value::String("   ".to_string()),
+            serde_json::Value::String("deadbeef_too_short".to_string()),
+            serde_json::Value::String("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".to_string()),
+        ] {
+            let bad_sha_manifest = serde_json::json!({
+                "version_code": 12,
+                "version_name": "0.5.0",
+                "download_url": "https://cocursive.com/AetherMesh-Optimizer.apk",
+                "sha256": bad_sha
+            })
+            .to_string();
+            assert!(
+                parse_apk_update_manifest(&bad_sha_manifest, 9).is_err(),
+                "manifest with missing/invalid sha256 {bad_sha:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_http_decoder_reassembles_split_multibyte_utf8_token_symbol_and_4byte_codepoints() {
+        // Split `Ŧ` (U+0166, UTF-8 bytes 0xC5 0xA6) AND 4-byte `🌙` (U+1F319, 0xF0 0x9F 0x8C 0x99)
+        // directly mid-codepoint across 1-byte HTTP/1.1 chunks!
+        let mut wire = Vec::new();
+        wire.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+
+        let prefix = b"{\"display_symbol\":\"";
+        wire.extend_from_slice(format!("{:X}\r\n", prefix.len()).as_bytes());
+        wire.extend_from_slice(prefix);
+        wire.extend_from_slice(b"\r\n");
+
+        // `Ŧ` = [0xC5, 0xA6] split across TWO separate 1-byte HTTP chunks:
+        wire.extend_from_slice(b"1\r\n\xC5\r\n");
+        wire.extend_from_slice(b"1;ext=mid_codepoint\r\n\xA6\r\n");
+
+        let mid = b"\",\"note\":\"";
+        wire.extend_from_slice(format!("{:X}\r\n", mid.len()).as_bytes());
+        wire.extend_from_slice(mid);
+        wire.extend_from_slice(b"\r\n");
+
+        // `🌙` = [0xF0, 0x9F, 0x8C, 0x99] split across FOUR 1-byte HTTP chunks:
+        for &b in "🌙".as_bytes() {
+            wire.extend_from_slice(b"1\r\n");
+            wire.push(b);
+            wire.extend_from_slice(b"\r\n");
+        }
+
+        let suffix = b"\"}";
+        wire.extend_from_slice(format!("{:X}\r\n", suffix.len()).as_bytes());
+        wire.extend_from_slice(suffix);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let mut duplex = MockHttpDuplex::new(wire);
+        let (status, body) =
+            exchange_http11_over_stream(&mut duplex, b"GET /api/miner/worker/status HTTP/1.1\r\n\r\n")
+                .expect("split multi-byte UTF-8 across HTTP chunks must never panic or corrupt");
+        assert_eq!(status, 200);
+        assert!(
+            !body.contains('\u{FFFD}'),
+            "reassembled UTF-8 body must not contain replacement characters: {body}"
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+        assert_eq!(parsed["display_symbol"].as_str(), Some(COMPUTE_TOKEN_SYMBOL));
+        assert_eq!(parsed["note"].as_str(), Some("🌙"));
+    }
+
+    #[test]
+    fn fwht_quant_bits_validation_handles_zero_and_above_8_without_overflow_or_nan() {
+        let delta: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.23).cos() * 4.5).collect();
+        for extreme_bits in [0u8, 1, 2, 4, 6, 8, 9, 15, 16, 31, 64, 255] {
+            let mut err_buf = vec![0.0f32; delta.len()];
+            let mut prev_buf = vec![0.25f32; delta.len()];
+            let decoded = encode_decode_fwht_sign_coherent(
+                &delta,
+                &mut err_buf,
+                &mut prev_buf,
+                0.65,
+                extreme_bits,
+            );
+            assert_eq!(decoded.len(), delta.len());
+            assert!(
+                decoded.iter().all(|v| v.is_finite()),
+                "non-finite FWHT output for quant_bits={extreme_bits}"
+            );
+            assert!(
+                err_buf.iter().all(|v| v.is_finite()),
+                "non-finite error_buf for quant_bits={extreme_bits}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_constraint_filter_constrains_genome_padding_beta_and_rejected_ids() {
+        let failures = vec![
+            FailedHypothesis {
+                policy_id: "apk-synth-g001-transcontinentalmobile-0001".to_string(),
+                target_cell: RegimeCell::TranscontinentalMobile,
+                reason: AnchorRejectReason::CosineBelowAnchor {
+                    measured: 0.910,
+                    minimum: 0.965,
+                },
+                measured_cosine: Some(0.910),
+                measured_tps: None,
+                vm_steps: 8,
+            },
+            FailedHypothesis {
+                policy_id: "apk-synth-g001-transcontinentalmobile-0002".to_string(),
+                target_cell: RegimeCell::TranscontinentalMobile,
+                reason: AnchorRejectReason::FuelExhausted {
+                    executed_steps: 151,
+                    limit: 150,
+                },
+                measured_cosine: None,
+                measured_tps: None,
+                vm_steps: 151,
+            },
+            FailedHypothesis {
+                policy_id: "apk-synth-g001-transcontinentalmobile-0003".to_string(),
+                target_cell: RegimeCell::TranscontinentalMobile,
+                reason: AnchorRejectReason::DidNotBeatElite {
+                    candidate_tps: 18.0,
+                    current_elite_tps: 25.0,
+                },
+                measured_cosine: Some(0.992),
+                measured_tps: Some(18.0),
+                vm_steps: 22,
+            },
+            FailedHypothesis {
+                policy_id: "apk-synth-g001-transcontinentalmobile-0004".to_string(),
+                target_cell: RegimeCell::TranscontinentalMobile,
+                reason: AnchorRejectReason::DidNotBeatElite {
+                    candidate_tps: 19.0,
+                    current_elite_tps: 25.0,
+                },
+                measured_cosine: Some(0.993),
+                measured_tps: Some(19.0),
+                vm_steps: 22,
+            },
+        ];
+
+        let nf = NegativeConstraintFilter::from_failed_hypotheses(&failures);
+        assert!(nf.forbid_2bit_quant);
+        assert!(nf.restrict_aux_padding);
+        assert_eq!(
+            nf.stagnant_cell_failures[RegimeCell::TranscontinentalMobile as usize],
+            2
+        );
+        assert_eq!(nf.rejected_policy_ids.len(), 4);
     }
 }

@@ -55,7 +55,7 @@ struct FourPhoneCluster {
 impl FourPhoneCluster {
     fn spawn_virtual_ring(vault_dir: &Path, seed: u64) -> Result<Self, String> {
         let _ = std::fs::create_dir_all(vault_dir);
-        let vault_path = vault_dir.join("qwen25_coder_151k_ring_judge.gguf");
+        let vault_path = vault_dir.join("synthetic_151k_ring_judge.bin");
 
         let phone_1gb = VirtualPhoneNode::spawn(
             "phone-1gb-armv7",
@@ -408,7 +408,7 @@ pub fn run_immutable_four_phone_ring_judge() -> Result<RingBenchmarkReport, Stri
 
 fn print_ring_benchmark_report(r: &RingBenchmarkReport) {
     println!(
-        "AETHERMESH-ANDROID-LAB // IMMUTABLE 4-PHONE LAN RING JUDGE (seed=0x{:08X}, 1GB+2GB+4GB+8GB, 151,936-vocab GGUF)",
+        "AETHERMESH-ANDROID-LAB // SYNTHETIC 4-NODE LOOPBACK RING BENCHMARK (seed=0x{:08X}, 1GB+2GB+4GB+8GB sim, 151,936-row synthetic Q4_0)",
         r.seed
     );
     println!("{}", "-".repeat(104));

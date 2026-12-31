@@ -20,6 +20,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import org.json.JSONObject
 
 /**
  * Steady `#000000` zero-flicker OLED keep-alive screen with a drifting status HUD
@@ -76,10 +77,15 @@ class BlackOledKeepAliveActivity : Activity() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 ACTION_CLOSE_BLACK_OLED -> {
-                    finishSilently()
+                    releaseKeepScreenOnAndFinish()
                 }
                 OptimizerForegroundService.ACTION_STATUS_BROADCAST -> {
-                    refreshDimHudLine()
+                    val payload = intent.getStringExtra(OptimizerForegroundService.EXTRA_STATUS_JSON)
+                    if (shouldDismissForThermalOrHardwareGuard(payload)) {
+                        releaseKeepScreenOnAndFinish()
+                    } else {
+                        refreshDimHudLine()
+                    }
                 }
             }
         }
@@ -129,6 +135,11 @@ class BlackOledKeepAliveActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        if (shouldDismissForThermalOrHardwareGuard(null)) {
+            OptimizerForegroundService.setOledEnabledFromUi(this, enabled = false, notifyUi = true)
+            releaseKeepScreenOnAndFinish()
+            return
+        }
         applyImmersiveFullscreen()
         syncServiceOledFlagIfLaunchedDirectly()
         refreshDimHudLine()
@@ -197,8 +208,31 @@ class BlackOledKeepAliveActivity : Activity() {
         mainHandler.postDelayed(expireOverlayHintRunnable, PEEK_EXIT_WINDOW_MS)
     }
 
+    private fun shouldDismissForThermalOrHardwareGuard(rawJson: String?): Boolean {
+        val snap = OptimizerForegroundService.readSnapshot()
+        if (!snap.serviceRunning) return true
+        if (snap.thermalState.contains("Paused", ignoreCase = true) || snap.batteryTempC >= 37.5f) {
+            return true
+        }
+        if (!OptimizerForegroundService.isBlackOledAllowedByGuard()) {
+            return true
+        }
+        val parsed = rawJson?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (parsed != null && parsed.has("enable_black_oled_activity") &&
+            !parsed.optBoolean("enable_black_oled_activity", true)
+        ) {
+            return true
+        }
+        return false
+    }
+
     private fun exitOledModeByUserTap() {
         OptimizerForegroundService.setOledEnabledFromUi(this, enabled = false, notifyUi = true)
+        releaseKeepScreenOnAndFinish()
+    }
+
+    private fun releaseKeepScreenOnAndFinish() {
+        runCatching { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
         finishSilently()
     }
 

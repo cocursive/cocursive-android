@@ -16,8 +16,8 @@ use std::time::Duration;
 pub const DEFAULT_FORGE_TIMEOUT_MS: u64 = 8_000;
 /// Strict upper bound (256 KiB) on inbound HTTP/1.1 response headers + body in JNI/NDK memory.
 pub const MAX_HTTP_RESPONSE_BYTES: usize = 256 * 1024;
-/// Canonical HTTP `User-Agent` header identifying native Android NDK v0.4.4 Forge miners.
-pub const FORGE_USER_AGENT: &str = "CoCursive-Android-NDK/0.4.4";
+/// Canonical HTTP `User-Agent` header identifying native Android NDK Forge miners.
+pub const FORGE_USER_AGENT: &str = concat!("CoCursive-Android-NDK/", env!("CARGO_PKG_VERSION"));
 /// CoCursive Compute Token symbol (`Ŧ`, Unicode U+0166).
 pub const COMPUTE_TOKEN_SYMBOL: &str = "\u{0166}";
 /// Micro-token fixed-point denominator (`1 Ŧ = 1_000_000` micro-tokens).
@@ -194,8 +194,8 @@ struct RawApkVersionManifest {
     notes: Option<String>,
 }
 
-/// Verifies that an update URL uses `https://` without userinfo spoofing and targets
-/// `cocursive.com` (or `*.cocursive.com`) or `github.com` (or `*.github.com`).
+/// Verifies that an update URL uses `https://` without userinfo spoofing or path traversal
+/// and targets `cocursive.com` (or `*.cocursive.com`) or `https://github.com/cocursive/...`.
 pub fn is_trusted_update_https_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
     if trimmed.len() < 10
@@ -220,10 +220,27 @@ pub fn is_trusted_update_https_url(raw_url: &str) -> bool {
         return false;
     };
     let host = host_only.trim().to_ascii_lowercase();
-    host == "cocursive.com"
-        || host.ends_with(".cocursive.com")
-        || host == "github.com"
-        || host.ends_with(".github.com")
+    let tail = &after_scheme[authority_end..];
+    let path_end = tail.find(|c| matches!(c, '?' | '#')).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    let path_lower = path.to_ascii_lowercase();
+    if path_lower.contains("%2e")
+        || path_lower.contains("%2f")
+        || path_lower.contains("%5c")
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return false;
+    }
+
+    if host == "cocursive.com" || host.ends_with(".cocursive.com") {
+        return true;
+    }
+    if host == "github.com" {
+        if let Some(after_org) = path_lower.strip_prefix("/cocursive/") {
+            return !after_org.trim_matches('/').is_empty();
+        }
+    }
+    false
 }
 
 /// Formats a 64-character hex SHA-256 digest as `first8...last8` for compact mobile banners.
@@ -297,11 +314,10 @@ pub fn parse_apk_update_manifest(
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if !sha_first_token.is_empty()
-        && (sha_first_token.len() != 64
-            || !sha_first_token.bytes().all(|b| b.is_ascii_hexdigit()))
+    if sha_first_token.len() != 64
+        || !sha_first_token.bytes().all(|b| b.is_ascii_hexdigit())
     {
-        return Err("sha256 must be a valid 64-character hex digest".to_string());
+        return Err("sha256 is required and must be a valid 64-character hex digest".to_string());
     }
 
     let notes: String = raw
@@ -466,15 +482,13 @@ fn is_private_or_localhost_host(host: &str) -> bool {
     false
 }
 
-/// Returns `true` ONLY for loopback endpoints permitted to carry `Authorization: Bearer ccw_...`
-/// over cleartext `http://` (`127.0.0.0/8`, `::1`, `localhost`, and Android emulator `10.0.2.2`).
+/// Returns `true` ONLY for strict host-local loopback endpoints permitted to carry
+/// `Authorization: Bearer ccw_...` over cleartext `http://` (`127.0.0.1`, `::1`, `localhost`).
+/// Note: `10.0.2.2` is intentionally excluded because it is routable on `10.0.0.0/8` Wi-Fi LANs.
 pub fn is_loopback_bearer_allowed_host(host: &str) -> bool {
     let lower = host.trim().to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower == "10.0.2.2" {
+    if lower == "localhost" || lower == "127.0.0.1" {
         return true;
-    }
-    if let Ok(ip4) = lower.parse::<Ipv4Addr>() {
-        return ip4.is_loopback();
     }
     let unbracketed = lower
         .strip_prefix('[')
@@ -486,19 +500,26 @@ pub fn is_loopback_bearer_allowed_host(host: &str) -> bool {
     false
 }
 
-/// Returns `true` if `Authorization: Bearer` may be transmitted to `ep`:
+/// Returns `true` if `Authorization: Bearer` (or pairing token issuance) may be transmitted to `ep`:
 /// - Always allowed over TLS (`https://`),
-/// - Over plaintext `http://`, strictly restricted to loopback (`127.0.0.1`, `localhost`, `10.0.2.2`, `::1`).
+/// - Over plaintext `http://`, strictly restricted to host loopback (`127.0.0.1`, `localhost`, `::1`).
 pub fn endpoint_allows_bearer_token(ep: &ParsedForgeEndpoint) -> bool {
     ep.is_https || is_loopback_bearer_allowed_host(&ep.host)
 }
 
+/// Mirrors Android's `res/xml/network_security_config.xml` for native POSIX sockets:
+/// requires `https://` for every non-loopback host (`127.0.0.1`, `localhost`, `::1` only for `http://`).
+pub fn endpoint_allowed_by_android_network_policy(ep: &ParsedForgeEndpoint) -> bool {
+    ep.is_https || is_loopback_bearer_allowed_host(&ep.host)
+}
+
 /// Normalizes a Forge server URL:
-/// - Defaults every non-loopback / non-RFC1918-private host to `https://` regardless of custom
-///   port (e.g. `cocursive.com:8443` -> `https://cocursive.com:8443`),
+/// - Defaults every non-loopback host (including bare RFC1918 LAN IPs such as `10.0.2.2` or
+///   `192.168.x.x` and public domains) to `https://`,
+/// - Defaults bare loopback (`127.0.0.1`, `::1`, `localhost`) to `http://`,
 /// - Upgrades accidental `http://` on public hosts to `https://`, preserving explicit `http://`
-///   only on local/test/RFC1918 endpoints (`127.0.0.1`, `localhost`, `10.x`, `192.168.x`, `172.16-31.x`, `.local`),
-/// - Defaults bare local/RFC1918 endpoints to `http://` and preserves explicit `https://` everywhere.
+///   only on local/RFC1918 endpoints (subject to `endpoint_allows_bearer_token` and Android
+///   `network_security_config.xml` enforcement).
 pub fn normalize_forge_base_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -523,7 +544,7 @@ pub fn normalize_forge_base_url(raw: &str) -> String {
     let authority = trimmed.split('/').next().unwrap_or(trimmed);
     let scheme = match split_authority_host_port(authority) {
         Ok((host_only, _, _)) => {
-            if is_private_or_localhost_host(&host_only) {
+            if is_loopback_bearer_allowed_host(&host_only) {
                 "http"
             } else {
                 "https"
@@ -724,6 +745,16 @@ impl ForgeHttpClient {
         self.negotiated_schema
     }
 
+    /// Synchronizes negotiated schema and challenge state learned during an unlocked step
+    /// back into the persistent client without clobbering concurrent `worker_token` updates.
+    pub fn sync_session_from(&mut self, active: &ForgeHttpClient) {
+        if self.base_url == active.base_url {
+            self.negotiated_schema = active.negotiated_schema;
+            self.last_job_id = active.last_job_id.clone();
+            self.last_job_nonce = active.last_job_nonce.clone();
+        }
+    }
+
     /// Claims a 6-character user pairing code via `POST /api/miner/pair/claim`, returning the
     /// issued `ccw_...` worker token, `cc1_...` account handle, and `dev_...` device ID.
     pub fn claim_pairing_code(
@@ -735,6 +766,13 @@ impl ForgeHttpClient {
         let clean_code = pairing_code.trim().to_ascii_uppercase();
         if clean_code.is_empty() {
             return Err("pairing_code cannot be empty".to_string());
+        }
+        let ep = parse_forge_endpoint(&self.base_url, "/api/miner/pair/claim")?;
+        if !endpoint_allows_bearer_token(&ep) {
+            return Err(format!(
+                "refusing to claim worker_token over non-loopback cleartext HTTP endpoint '{}'",
+                self.base_url
+            ));
         }
         let req_payload = MinerPairClaimRequest {
             pairing_code: clean_code,
@@ -885,13 +923,18 @@ impl ForgeHttpClient {
             .map_err(|e| format!("decode /api/apk-forge/submit response failed: {e}"))
     }
 
-    fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+    fn connect_tcp(&self, host: &str, port: u16, require_loopback_ip: bool) -> Result<TcpStream, String> {
         let addrs: Vec<SocketAddr> = (host, port)
             .to_socket_addrs()
             .map_err(|e| format!("resolve {host}:{port} failed: {e}"))?
+            .filter(|a| !require_loopback_ip || a.ip().is_loopback())
             .collect();
         if addrs.is_empty() {
-            return Err(format!("no IP address resolved for {host}:{port}"));
+            return Err(if require_loopback_ip {
+                format!("refusing cleartext connection: {host}:{port} did not resolve to a loopback IP")
+            } else {
+                format!("no IP address resolved for {host}:{port}")
+            });
         }
 
         let mut last_err = String::new();
@@ -971,7 +1014,15 @@ impl ForgeHttpClient {
     }
 
     fn connect_transport(&self, ep: &ParsedForgeEndpoint) -> Result<ForgeTransport, String> {
-        let tcp_stream = self.connect_tcp(&ep.host, ep.port)?;
+        #[cfg(target_os = "android")]
+        if !endpoint_allowed_by_android_network_policy(ep) {
+            return Err(format!(
+                "cleartext HTTP to non-loopback host '{}' is blocked by Android network security policy; use https://",
+                ep.host
+            ));
+        }
+        let require_loopback_ip = !ep.is_https && is_loopback_bearer_allowed_host(&ep.host);
+        let tcp_stream = self.connect_tcp(&ep.host, ep.port, require_loopback_ip)?;
         if ep.is_https {
             let tls_cfg = shared_tls_config()?;
             let server_name = ServerName::try_from(ep.host.clone())
@@ -1183,13 +1234,15 @@ fn exchange_http11_keepalive<S: Read + Write>(
         resp_bytes.truncate(end);
     }
 
-    let resp_str = String::from_utf8_lossy(&resp_bytes).into_owned();
-    let (headers, raw_body) = resp_str.split_once("\r\n\r\n").ok_or_else(|| {
-        KeepAliveExchangeError::Fatal(
+    let Some(body_start) = header_end_idx else {
+        return Err(KeepAliveExchangeError::Fatal(
             "malformed HTTP response missing header separator".to_string(),
-        )
-    })?;
-    let status_code = headers
+        ));
+    };
+
+    let header_end = body_start - 4;
+    let headers_str = String::from_utf8_lossy(&resp_bytes[..header_end]);
+    let status_code = headers_str
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
@@ -1198,28 +1251,35 @@ fn exchange_http11_keepalive<S: Read + Write>(
             KeepAliveExchangeError::Fatal("malformed HTTP status line".to_string())
         })?;
 
-    let decoded_body = if is_chunked
-        || headers
+    let raw_body_bytes = &resp_bytes[body_start..];
+    let decoded_body_bytes = if is_chunked
+        || headers_str
             .to_ascii_lowercase()
             .contains("transfer-encoding: chunked")
     {
-        decode_chunked_body(raw_body).map_err(KeepAliveExchangeError::Fatal)?
+        decode_chunked_body_bytes(raw_body_bytes).map_err(KeepAliveExchangeError::Fatal)?
     } else {
         if let Some(clen) = expected_content_len {
-            if raw_body.len() < clen {
+            if raw_body_bytes.len() < clen {
                 return Err(KeepAliveExchangeError::Fatal(format!(
                     "truncated HTTP response body ({} < {clen} bytes)",
-                    raw_body.len()
+                    raw_body_bytes.len()
                 )));
             }
         }
-        if raw_body.len() > MAX_HTTP_RESPONSE_BYTES {
+        let effective_len = expected_content_len.unwrap_or(raw_body_bytes.len());
+        if effective_len > MAX_HTTP_RESPONSE_BYTES {
             return Err(KeepAliveExchangeError::Fatal(format!(
                 "HTTP response body exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
                 MAX_HTTP_RESPONSE_BYTES
             )));
         }
-        raw_body.to_string()
+        raw_body_bytes[..effective_len].to_vec()
+    };
+
+    let decoded_body = match String::from_utf8(decoded_body_bytes) {
+        Ok(valid) => valid,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
     };
 
     let can_reuse = is_http11
@@ -1233,6 +1293,7 @@ fn exchange_http11_keepalive<S: Read + Write>(
 
 fn find_chunked_body_end(body: &[u8]) -> Result<Option<usize>, String> {
     let mut cursor = 0usize;
+    let mut total_decoded = 0usize;
     while cursor < body.len() {
         let Some(rel_eol) = body[cursor..].windows(2).position(|w| w == b"\r\n") else {
             return Ok(None);
@@ -1246,7 +1307,10 @@ fn find_chunked_body_end(body: &[u8]) -> Result<Option<usize>, String> {
         }
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| format!("malformed HTTP chunked length '{hex_part}'"))?;
-        if chunk_len > MAX_HTTP_RESPONSE_BYTES {
+        total_decoded = total_decoded
+            .checked_add(chunk_len)
+            .ok_or_else(|| "HTTP chunked length overflow".to_string())?;
+        if chunk_len > MAX_HTTP_RESPONSE_BYTES || total_decoded > MAX_HTTP_RESPONSE_BYTES {
             return Err(format!(
                 "HTTP chunked body exceeded MAX_HTTP_RESPONSE_BYTES ({} bytes)",
                 MAX_HTTP_RESPONSE_BYTES
@@ -1262,7 +1326,10 @@ fn find_chunked_body_end(body: &[u8]) -> Result<Option<usize>, String> {
             }
             return Ok(None);
         }
-        let next_chunk = data_start.saturating_add(chunk_len).saturating_add(2);
+        let next_chunk = data_start
+            .checked_add(chunk_len)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| "HTTP chunk frame offset overflow".to_string())?;
         if body.len() < next_chunk {
             return Ok(None);
         }
@@ -1274,17 +1341,27 @@ fn find_chunked_body_end(body: &[u8]) -> Result<Option<usize>, String> {
     Ok(None)
 }
 
-fn decode_chunked_body(mut input: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(input.len().min(MAX_HTTP_RESPONSE_BYTES));
-    let mut saw_chunk = false;
-    while let Some((len_hex, rest)) = input.split_once("\r\n") {
-        let trimmed = len_hex.split(';').next().unwrap_or("").trim();
-        if trimmed.is_empty() && !saw_chunk {
-            break;
+/// Reassembles HTTP/1.1 `Transfer-Encoding: chunked` payloads strictly on raw wire bytes (`&[u8]`)
+/// *before* UTF-8 decoding so multi-byte codepoints (e.g. `Ŧ` `0xC5 0xA6` or 4-byte UTF-8)
+/// split mid-character across chunk boundaries never panic or corrupt into `U+FFFD`.
+pub(crate) fn decode_chunked_body_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len().min(MAX_HTTP_RESPONSE_BYTES));
+    let mut cursor = 0usize;
+    let mut saw_terminal_chunk = false;
+
+    while cursor < input.len() {
+        let Some(rel_eol) = input[cursor..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated HTTP chunked header missing CRLF".to_string());
+        };
+        let line_end = cursor + rel_eol;
+        let line_str = core::str::from_utf8(&input[cursor..line_end])
+            .map_err(|_| "non-ASCII HTTP chunk length line".to_string())?;
+        let trimmed = line_str.split(';').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            return Err("empty HTTP chunk length header".to_string());
         }
         let chunk_len = usize::from_str_radix(trimmed, 16)
             .map_err(|_| format!("malformed HTTP chunked length '{trimmed}'"))?;
-        saw_chunk = true;
         if chunk_len > MAX_HTTP_RESPONSE_BYTES
             || out.len().saturating_add(chunk_len) > MAX_HTTP_RESPONSE_BYTES
         {
@@ -1293,19 +1370,38 @@ fn decode_chunked_body(mut input: &str) -> Result<String, String> {
                 MAX_HTTP_RESPONSE_BYTES
             ));
         }
+
+        let data_start = line_end + 2;
         if chunk_len == 0 {
-            break;
+            if input.len() >= data_start + 2 && &input[data_start..data_start + 2] == b"\r\n" {
+                saw_terminal_chunk = true;
+                break;
+            }
+            if input[data_start..].windows(4).any(|w| w == b"\r\n\r\n") {
+                saw_terminal_chunk = true;
+                break;
+            }
+            return Err("truncated HTTP chunked trailer missing final CRLF".to_string());
         }
-        if rest.len() < chunk_len {
+
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| "HTTP chunk data offset overflow".to_string())?;
+        let next_chunk = data_end
+            .checked_add(2)
+            .ok_or_else(|| "HTTP chunk CRLF offset overflow".to_string())?;
+        if input.len() < next_chunk {
             return Err("truncated HTTP chunked response body".to_string());
         }
-        out.push_str(&rest[..chunk_len]);
-        let after = &rest[chunk_len..];
-        input = after.strip_prefix("\r\n").unwrap_or(after);
+        if &input[data_end..next_chunk] != b"\r\n" {
+            return Err("malformed HTTP chunk frame missing trailing CRLF".to_string());
+        }
+        out.extend_from_slice(&input[data_start..data_end]);
+        cursor = next_chunk;
     }
-    if !saw_chunk {
-        Ok(input.to_string())
-    } else {
-        Ok(out)
+
+    if !saw_terminal_chunk {
+        return Err("truncated HTTP chunked response missing terminating 0-chunk".to_string());
     }
+    Ok(out)
 }
